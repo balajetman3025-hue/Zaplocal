@@ -62,76 +62,86 @@ export function clearSessionCookie(res: Response): void {
   });
 }
 
-export function authenticate(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  let token: string | null = null;
-  let usedCookie = false;
+export async function authenticate(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    let token: string | null = null;
+    let usedCookie = false;
 
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7).trim();
-  } else {
-    token = extractCookieToken(req);
-    usedCookie = Boolean(token);
-  }
-
-  if (!token) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
-    return;
-  }
-
-  // CSRF defense for cookie-authenticated state-changing requests
-  if (usedCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-    const xRequestedWith = req.headers['x-requested-with'];
-    const origin = req.headers.origin;
-    const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
-    let originMatchesHost = false;
-    if (origin && host) {
-      try {
-        originMatchesHost = new URL(origin).host === host;
-      } catch {
-        originMatchesHost = false;
-      }
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else {
+      token = extractCookieToken(req);
+      usedCookie = Boolean(token);
     }
-    if (xRequestedWith !== 'ZapLocal' && !originMatchesHost) {
-      res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
       return;
     }
-  }
 
-  const decoded = verifyToken(token);
-  if (!decoded) {
-    res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
-    return;
-  }
-
-  const user = db
-    .prepare('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?')
-    .get(decoded.sub) as AuthUser | undefined;
-
-  if (!user) {
-    res.status(401).json({ error: 'Account no longer exists.' });
-    return;
-  }
-
-  req.user = user;
-  next();
-}
-
-export function optionalAuthenticate(req: AuthedRequest, _res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : extractCookieToken(req);
-  if (token) {
-    const decoded = verifyToken(token);
-    if (decoded) {
-      const user = db
-        .prepare('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?')
-        .get(decoded.sub) as AuthUser | undefined;
-      if (user) {
-        req.user = user;
+    // CSRF defense for cookie-authenticated state-changing requests
+    if (usedCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const xRequestedWith = req.headers['x-requested-with'];
+      const origin = req.headers.origin;
+      const host = (req.headers['x-forwarded-host'] as string) || req.headers.host || '';
+      let originMatchesHost = false;
+      if (origin && host) {
+        try {
+          originMatchesHost = new URL(origin).host === host;
+        } catch {
+          originMatchesHost = false;
+        }
+      }
+      if (xRequestedWith !== 'ZapLocal' && !originMatchesHost) {
+        res.status(403).json({ error: 'Forbidden: Invalid request origin.' });
+        return;
       }
     }
+
+    const decoded = verifyToken(token);
+    if (!decoded) {
+      res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+      return;
+    }
+
+    const user = await db.get<AuthUser>(
+      'SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?',
+      decoded.sub
+    );
+
+    if (!user) {
+      res.status(401).json({ error: 'Account no longer exists.' });
+      return;
+    }
+
+    req.user = user;
+    next();
+  } catch (err) {
+    next(err);
   }
-  next();
+}
+
+export async function optionalAuthenticate(req: AuthedRequest, _res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : extractCookieToken(req);
+    if (token) {
+      const decoded = verifyToken(token);
+      if (decoded) {
+        const user = await db.get<AuthUser>(
+          'SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?',
+          decoded.sub
+        );
+        if (user) {
+          req.user = user;
+        }
+      }
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 export function requireRole(...roles: UserRole[]) {

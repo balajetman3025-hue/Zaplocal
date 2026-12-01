@@ -64,8 +64,14 @@ function sanitizeText(val: unknown, maxLen = 300): string {
   return val.trim().slice(0, maxLen);
 }
 
-function hydrateOrder(orderId: string): Record<string, unknown> | null {
-  const order = db.prepare(`
+const asyncHandler =
+  (fn: (req: AuthedRequest, res: express.Response, next: express.NextFunction) => Promise<unknown> | unknown) =>
+  (req: AuthedRequest, res: express.Response, next: express.NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+
+async function hydrateOrder(orderId: string): Promise<Record<string, unknown> | null> {
+  const order = await db.get(`
     SELECT o.*,
       s.name as shop_name, s.address as shop_address, s.phone as shop_phone,
       s.lat as shop_lat, s.lng as shop_lng, s.image_url as shop_image, s.owner_id as shop_owner_id,
@@ -78,12 +84,12 @@ function hydrateOrder(orderId: string): Record<string, unknown> | null {
     JOIN users c ON o.customer_id = c.id
     LEFT JOIN drivers d ON o.driver_id = d.id
     WHERE o.id = ?
-  `).get(orderId) as Record<string, unknown> | undefined;
+  `, orderId) as Record<string, unknown> | undefined;
 
   if (!order) return null;
 
-  const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId);
-  const proof = db.prepare('SELECT * FROM delivery_proofs WHERE order_id = ?').get(orderId);
+  const items = await db.all('SELECT * FROM order_items WHERE order_id = ?', orderId);
+  const proof = await db.get('SELECT * FROM delivery_proofs WHERE order_id = ?', orderId);
 
   let eta_mins: number | null = null;
   if (order.driver_lat && order.driver_lng && order.order_status !== 'delivered') {
@@ -107,8 +113,20 @@ function hydrateOrder(orderId: string): Record<string, unknown> | null {
 export function createApiRouter() {
   const router = express.Router();
 
+  router.get(
+    '/health',
+    asyncHandler(async (_req, res) => {
+      await db.get('SELECT 1 as ok');
+      res.json({
+        ok: true,
+        database: db.isPostgres ? 'supabase_postgres' : 'sqlite',
+        timestamp: new Date().toISOString(),
+      });
+    })
+  );
+
   // Secure image upload endpoint
-  router.post('/uploads', authenticate, upload.array('files', 6), (req, res) => {
+  router.post('/uploads', authenticate, upload.array('files', 6), asyncHandler(async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
     if (files.length === 0) {
       res.status(400).json({ error: 'Please select at least one valid image file.' });
@@ -116,22 +134,22 @@ export function createApiRouter() {
     }
     const urls = files.map((f) => `/uploads/${path.basename(f.filename)}`);
     res.json({ urls });
-  });
+  }));
 
   // ---------------- AUTH ROUTES ----------------
-  router.get('/auth/me', authenticate, (req: AuthedRequest, res) => {
+  router.get('/auth/me', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
     const user = req.user!;
     let shop = null;
     let driver = null;
     if (user.role === 'shop_owner') {
-      shop = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(user.id) || null;
+      shop = await db.get('SELECT * FROM shops WHERE owner_id = ?', user.id) || null;
     } else if (user.role === 'driver') {
-      driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(user.id) || null;
+      driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', user.id) || null;
     }
     res.json({ user, shop, driver });
-  });
+  }));
 
-  router.post('/auth/register', authLimiter, (req, res) => {
+  router.post('/auth/register', authLimiter, asyncHandler(async (req, res) => {
     const name = sanitizeText(req.body.name, 80);
     const email = sanitizeText(req.body.email, 120).toLowerCase();
     const phone = sanitizeText(req.body.phone, 24);
@@ -147,7 +165,7 @@ export function createApiRouter() {
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM users WHERE email = ? OR phone = ?').get(email, phone);
+    const existing = await db.get('SELECT id FROM users WHERE email = ? OR phone = ?', email, phone);
     if (existing) {
       res.status(409).json({ error: 'An account with this email or mobile number already exists.' });
       return;
@@ -157,35 +175,33 @@ export function createApiRouter() {
     const now = new Date().toISOString();
     const passwordHash = bcrypt.hashSync(password, 10);
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO users (id, name, email, phone, password_hash, role, avatar_url, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, name, email, phone, passwordHash, role, '', now);
+    `, id, name, email, phone, passwordHash, role, '', now);
 
     // If registering as customer, create a default neighborhood address
     if (role === 'customer') {
-      db.prepare(`
+      await db.run(`
         INSERT INTO customer_addresses (id, customer_id, label, address_line, landmark, lat, lng, is_default, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
-      `).run(
-        `addr_${crypto.randomUUID().slice(0, 10)}`,
+      `, `addr_${crypto.randomUUID().slice(0, 10)}`,
         id,
         'Home',
         sanitizeText(req.body.address, 200) || '100ft Road, Indiranagar, Bengaluru',
         'Near Main Junction',
         Number(req.body.lat) || 12.9765,
         Number(req.body.lng) || 77.6395,
-        now
-      );
+        now);
     }
 
     const user: AuthUser = { id, name, email, phone, role, avatar_url: '', created_at: now };
     const token = signToken(user);
     setSessionCookie(res, token);
     res.status(201).json({ token, user, shop: null, driver: null });
-  });
+  }));
 
-  router.post('/auth/login', authLimiter, (req, res) => {
+  router.post('/auth/login', authLimiter, asyncHandler(async (req, res) => {
     const identifier = sanitizeText(req.body.identifier || req.body.email, 120).toLowerCase();
     const password = typeof req.body.password === 'string' ? req.body.password : '';
     if (!identifier || !password) {
@@ -193,9 +209,7 @@ export function createApiRouter() {
       return;
     }
 
-    const row = db
-      .prepare('SELECT * FROM users WHERE lower(email) = ? OR phone = ?')
-      .get(identifier, identifier) as (AuthUser & { password_hash: string }) | undefined;
+    const row = await db.get('SELECT * FROM users WHERE lower(email) = ? OR phone = ?', identifier, identifier) as (AuthUser & { password_hash: string }) | undefined;
 
     if (!row || !bcrypt.compareSync(password, row.password_hash)) {
       res.status(401).json({ error: 'Invalid credentials.' });
@@ -214,12 +228,12 @@ export function createApiRouter() {
     const token = signToken(user);
     setSessionCookie(res, token);
 
-    const shop = user.role === 'shop_owner' ? db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(user.id) : null;
-    const driver = user.role === 'driver' ? db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(user.id) : null;
+    const shop = user.role === 'shop_owner' ? await db.get('SELECT * FROM shops WHERE owner_id = ?', user.id) : null;
+    const driver = user.role === 'driver' ? await db.get('SELECT * FROM drivers WHERE user_id = ?', user.id) : null;
     res.json({ token, user, shop, driver });
-  });
+  }));
 
-  router.post('/auth/otp/request', authLimiter, (req, res) => {
+  router.post('/auth/otp/request', authLimiter, asyncHandler(async (req, res) => {
     const phone = sanitizeText(req.body.phone, 24);
     if (!phone || phone.length < 8) {
       res.status(400).json({ error: 'Please enter a valid mobile number.' });
@@ -231,9 +245,9 @@ export function createApiRouter() {
       message: 'Verification OTP sent to your mobile number.',
       dev_otp_hint: code,
     });
-  });
+  }));
 
-  router.post('/auth/otp/verify', authLimiter, (req, res) => {
+  router.post('/auth/otp/verify', authLimiter, asyncHandler(async (req, res) => {
     const phone = sanitizeText(req.body.phone, 24);
     const otp = sanitizeText(req.body.otp, 8);
     const name = sanitizeText(req.body.name, 80);
@@ -244,33 +258,33 @@ export function createApiRouter() {
     }
     otpStore.delete(phone);
 
-    let row = db.prepare('SELECT * FROM users WHERE phone = ?').get(phone) as AuthUser | undefined;
+    let row = await db.get('SELECT * FROM users WHERE phone = ?', phone) as AuthUser | undefined;
     if (!row) {
       const id = `usr_${crypto.randomUUID().slice(0, 12)}`;
       const now = new Date().toISOString();
       const email = `${phone.replace(/[^0-9]/g, '')}@mobile.zaplocal`;
       const hash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
       const userName = name || `Customer ${phone.slice(-4)}`;
-      db.prepare(`
+      await db.run(`
         INSERT INTO users (id, name, email, phone, password_hash, role, avatar_url, created_at)
         VALUES (?, ?, ?, ?, ?, 'customer', '', ?)
-      `).run(id, userName, email, phone, hash, now);
-      db.prepare(`
+      `, id, userName, email, phone, hash, now);
+      await db.run(`
         INSERT INTO customer_addresses (id, customer_id, label, address_line, landmark, lat, lng, is_default, created_at)
         VALUES (?, ?, 'Home', '100ft Road, Indiranagar, Bengaluru', '', 12.9765, 77.6395, 1, ?)
-      `).run(`addr_${crypto.randomUUID().slice(0, 10)}`, id, now);
+      `, `addr_${crypto.randomUUID().slice(0, 10)}`, id, now);
       row = { id, name: userName, email, phone, role: 'customer', avatar_url: '', created_at: now };
     }
 
     const token = signToken(row);
     setSessionCookie(res, token);
-    const shop = row.role === 'shop_owner' ? db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(row.id) : null;
-    const driver = row.role === 'driver' ? db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(row.id) : null;
+    const shop = row.role === 'shop_owner' ? await db.get('SELECT * FROM shops WHERE owner_id = ?', row.id) : null;
+    const driver = row.role === 'driver' ? await db.get('SELECT * FROM drivers WHERE user_id = ?', row.id) : null;
     res.json({ token, user: row, shop, driver });
-  });
+  }));
 
   // Seamless demo persona login for testing all 3 interconnected portals
-  router.post('/auth/demo-login', authLimiter, (req, res) => {
+  router.post('/auth/demo-login', authLimiter, asyncHandler(async (req, res) => {
     const persona = sanitizeText(req.body.persona, 40);
     const personaToUserId: Record<string, string> = {
       customer_rahul: 'usr_customer_rahul',
@@ -286,9 +300,7 @@ export function createApiRouter() {
       return;
     }
 
-    const user = db
-      .prepare('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?')
-      .get(userId) as AuthUser | undefined;
+    const user = await db.get('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?', userId) as AuthUser | undefined;
     if (!user) {
       res.status(404).json({ error: 'Demo account not found.' });
       return;
@@ -296,17 +308,17 @@ export function createApiRouter() {
 
     const token = signToken(user);
     setSessionCookie(res, token);
-    const shop = user.role === 'shop_owner' ? db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(user.id) : null;
-    const driver = user.role === 'driver' ? db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(user.id) : null;
+    const shop = user.role === 'shop_owner' ? await db.get('SELECT * FROM shops WHERE owner_id = ?', user.id) : null;
+    const driver = user.role === 'driver' ? await db.get('SELECT * FROM drivers WHERE user_id = ?', user.id) : null;
     res.json({ token, user, shop, driver });
-  });
+  }));
 
-  router.post('/auth/logout', (_req, res) => {
+  router.post('/auth/logout', asyncHandler(async (_req, res) => {
     clearSessionCookie(res);
     res.json({ ok: true });
-  });
+  }));
 
-  router.patch('/auth/profile', authenticate, (req: AuthedRequest, res) => {
+  router.patch('/auth/profile', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
     const name = sanitizeText(req.body.name, 80);
     const phone = sanitizeText(req.body.phone, 24);
     if (!name || !phone) {
@@ -314,39 +326,37 @@ export function createApiRouter() {
       return;
     }
     try {
-      db.prepare('UPDATE users SET name = ?, phone = ? WHERE id = ?').run(name, phone, req.user!.id);
-      const updated = db
-        .prepare('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?')
-        .get(req.user!.id);
+      await db.run('UPDATE users SET name = ?, phone = ? WHERE id = ?', name, phone, req.user!.id);
+      const updated = await db.get('SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE id = ?', req.user!.id);
       res.json({ user: updated });
     } catch {
       res.status(409).json({ error: 'That mobile number is already used by another account.' });
     }
-  });
+  }));
 
   // ---------------- CUSTOMER DISCOVERY ----------------
-  router.get('/categories', (_req, res) => {
-    const categories = db.prepare(`
+  router.get('/categories', asyncHandler(async (_req, res) => {
+    const categories = await db.all(`
       SELECT c.*,
         (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.is_available = 1) as product_count
       FROM categories c
       ORDER BY c.sort_order ASC, c.name ASC
-    `).all();
+    `);
     res.json({ categories });
-  });
+  }));
 
-  router.get('/shops', (req, res) => {
+  router.get('/shops', asyncHandler(async (req, res) => {
     const lat = req.query.lat ? Number(req.query.lat) : null;
     const lng = req.query.lng ? Number(req.query.lng) : null;
     const search = sanitizeText(req.query.search, 100).toLowerCase();
     const category = sanitizeText(req.query.category, 60).toLowerCase();
 
-    const rows = db.prepare(`
+    const rows = await db.all(`
       SELECT s.*,
         (SELECT COUNT(*) FROM products p WHERE p.shop_id = s.id AND p.is_available = 1 AND p.stock_qty > 0) as product_count
       FROM shops s
       ORDER BY s.rating DESC
-    `).all() as Array<Record<string, unknown>>;
+    `) as Array<Record<string, unknown>>;
 
     const enriched = rows
       .map((shop): Record<string, unknown> => {
@@ -376,48 +386,48 @@ export function createApiRouter() {
       });
 
     res.json({ shops: enriched });
-  });
+  }));
 
-  router.get('/shops/:id', optionalAuthenticate, (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  router.get('/shops/:id', optionalAuthenticate, asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT * FROM shops WHERE id = ?', req.params.id) as Record<string, unknown> | undefined;
     if (!shop) {
       res.status(404).json({ error: 'Shop not found.' });
       return;
     }
 
-    const products = db.prepare(`
+    const products = await db.all(`
       SELECT p.*, c.name as category_name, c.slug as category_slug
       FROM products p
       JOIN categories c ON p.category_id = c.id
       WHERE p.shop_id = ?
       ORDER BY p.sales_count DESC
-    `).all(shop.id);
+    `, shop.id);
 
     const today = new Date().toISOString().slice(0, 10);
     const coupons = req.user
-      ? db.prepare(`
+      ? await db.all(`
           SELECT * FROM coupons
           WHERE shop_id = ? AND is_active = 1 AND expiry_date >= ? AND used_count < usage_limit
             AND (type = 'general' OR target_customer_id = ?)
-        `).all(shop.id, today, req.user.id)
-      : db.prepare(`
+        `, shop.id, today, req.user.id)
+      : await db.all(`
           SELECT * FROM coupons
           WHERE shop_id = ? AND is_active = 1 AND expiry_date >= ? AND used_count < usage_limit AND type = 'general'
-        `).all(shop.id, today);
+        `, shop.id, today);
 
-    const reviews = db.prepare(`
+    const reviews = await db.all(`
       SELECT r.*, u.name as customer_name
       FROM reviews r
       JOIN users u ON r.customer_id = u.id
       WHERE r.shop_id = ?
       ORDER BY r.created_at DESC
       LIMIT 15
-    `).all(shop.id);
+    `, shop.id);
 
     res.json({ shop, products, coupons, reviews });
-  });
+  }));
 
-  router.get('/products', (req, res) => {
+  router.get('/products', asyncHandler(async (req, res) => {
     const search = sanitizeText(req.query.search, 100).toLowerCase();
     const categorySlug = sanitizeText(req.query.category, 60);
     const shopId = sanitizeText(req.query.shop_id, 60);
@@ -450,7 +460,7 @@ export function createApiRouter() {
     }
     sql += ' ORDER BY p.sales_count DESC';
 
-    const rows = db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = await db.all(sql, ...params) as Array<Record<string, unknown>>;
     const filtered = rows.filter((row) => {
       if (lat !== null && lng !== null) {
         const dist = haversineKm(lat, lng, Number(row.shop_lat), Number(row.shop_lng));
@@ -460,17 +470,15 @@ export function createApiRouter() {
     });
 
     res.json({ products: filtered });
-  });
+  }));
 
   // ---------------- CUSTOMER ADDRESSES & WISHLIST ----------------
-  router.get('/addresses', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const addresses = db
-      .prepare('SELECT * FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC, created_at DESC')
-      .all(req.user!.id);
+  router.get('/addresses', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const addresses = await db.all('SELECT * FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC, created_at DESC', req.user!.id);
     res.json({ addresses });
-  });
+  }));
 
-  router.post('/addresses', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
+  router.post('/addresses', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const label = sanitizeText(req.body.label, 40) || 'Home';
     const address_line = sanitizeText(req.body.address_line, 240);
     const landmark = sanitizeText(req.body.landmark, 120);
@@ -486,37 +494,35 @@ export function createApiRouter() {
     const id = `addr_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
     if (is_default) {
-      db.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?').run(req.user!.id);
+      await db.run('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?', req.user!.id);
     }
-    db.prepare(`
+    await db.run(`
       INSERT INTO customer_addresses (id, customer_id, label, address_line, landmark, lat, lng, is_default, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, req.user!.id, label, address_line, landmark, lat, lng, is_default, now);
+    `, id, req.user!.id, label, address_line, landmark, lat, lng, is_default, now);
 
-    const address = db.prepare('SELECT * FROM customer_addresses WHERE id = ?').get(id);
+    const address = await db.get('SELECT * FROM customer_addresses WHERE id = ?', id);
     res.status(201).json({ address });
-  });
+  }));
 
-  router.patch('/addresses/:id/default', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const addr = db
-      .prepare('SELECT * FROM customer_addresses WHERE id = ? AND customer_id = ?')
-      .get(req.params.id, req.user!.id);
+  router.patch('/addresses/:id/default', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const addr = await db.get('SELECT * FROM customer_addresses WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id);
     if (!addr) {
       res.status(404).json({ error: 'Address not found.' });
       return;
     }
-    db.prepare('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?').run(req.user!.id);
-    db.prepare('UPDATE customer_addresses SET is_default = 1 WHERE id = ?').run(req.params.id);
+    await db.run('UPDATE customer_addresses SET is_default = 0 WHERE customer_id = ?', req.user!.id);
+    await db.run('UPDATE customer_addresses SET is_default = 1 WHERE id = ?', req.params.id);
     res.json({ ok: true });
-  });
+  }));
 
-  router.delete('/addresses/:id', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    db.prepare('DELETE FROM customer_addresses WHERE id = ? AND customer_id = ?').run(req.params.id, req.user!.id);
+  router.delete('/addresses/:id', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    await db.run('DELETE FROM customer_addresses WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id);
     res.json({ ok: true });
-  });
+  }));
 
-  router.get('/wishlist', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const items = db.prepare(`
+  router.get('/wishlist', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const items = await db.all(`
       SELECT w.id as wishlist_id, p.*, s.name as shop_name, c.name as category_name
       FROM wishlists w
       JOIN products p ON w.product_id = p.id
@@ -524,37 +530,33 @@ export function createApiRouter() {
       JOIN categories c ON p.category_id = c.id
       WHERE w.customer_id = ?
       ORDER BY w.created_at DESC
-    `).all(req.user!.id);
+    `, req.user!.id);
     res.json({ wishlist: items });
-  });
+  }));
 
-  router.post('/wishlist/toggle', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
+  router.post('/wishlist/toggle', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const productId = sanitizeText(req.body.product_id, 60);
     if (!productId) {
       res.status(400).json({ error: 'Product ID required.' });
       return;
     }
-    const existing = db
-      .prepare('SELECT id FROM wishlists WHERE customer_id = ? AND product_id = ?')
-      .get(req.user!.id, productId) as { id: string } | undefined;
+    const existing = await db.get('SELECT id FROM wishlists WHERE customer_id = ? AND product_id = ?', req.user!.id, productId) as { id: string } | undefined;
     if (existing) {
-      db.prepare('DELETE FROM wishlists WHERE id = ?').run(existing.id);
+      await db.run('DELETE FROM wishlists WHERE id = ?', existing.id);
       res.json({ wishlisted: false });
     } else {
-      db.prepare('INSERT INTO wishlists (id, customer_id, product_id, created_at) VALUES (?, ?, ?, ?)').run(
-        `wsh_${crypto.randomUUID().slice(0, 10)}`,
+      await db.run('INSERT INTO wishlists (id, customer_id, product_id, created_at) VALUES (?, ?, ?, ?)', `wsh_${crypto.randomUUID().slice(0, 10)}`,
         req.user!.id,
         productId,
-        new Date().toISOString()
-      );
+        new Date().toISOString());
       res.json({ wishlisted: true });
     }
-  });
+  }));
 
   // ---------------- COUPONS (CUSTOMER) ----------------
-  router.get('/coupons/my', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
+  router.get('/coupons/my', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const today = new Date().toISOString().slice(0, 10);
-    const coupons = db.prepare(`
+    const coupons = await db.all(`
       SELECT c.*, s.name as shop_name,
         (SELECT COUNT(*) FROM coupon_redemptions cr WHERE cr.coupon_id = c.id AND cr.customer_id = ?) as my_redemptions
       FROM coupons c
@@ -562,12 +564,12 @@ export function createApiRouter() {
       WHERE c.is_active = 1 AND c.expiry_date >= ? AND c.used_count < c.usage_limit
         AND (c.type = 'general' OR c.target_customer_id = ?)
       ORDER BY CASE WHEN c.type = 'personalized' THEN 0 ELSE 1 END, c.discount_percent DESC
-    `).all(req.user!.id, today, req.user!.id);
+    `, req.user!.id, today, req.user!.id);
 
     res.json({ coupons });
-  });
+  }));
 
-  router.post('/coupons/validate', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
+  router.post('/coupons/validate', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const code = sanitizeText(req.body.code, 40).toUpperCase();
     const shopId = sanitizeText(req.body.shop_id, 60);
     const subtotal = Number(req.body.subtotal) || 0;
@@ -577,7 +579,7 @@ export function createApiRouter() {
       return;
     }
 
-    const coupon = db.prepare('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?').get(code, shopId) as
+    const coupon = await db.get('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?', code, shopId) as
       | Record<string, unknown>
       | undefined;
 
@@ -617,22 +619,22 @@ export function createApiRouter() {
       coupon,
       discount_amount: discountAmount,
     });
-  });
+  }));
 
   // ---------------- PAYMENTS & ORDERS (CUSTOMER) ----------------
-  router.get('/payments/history', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const payments = db.prepare(`
+  router.get('/payments/history', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const payments = await db.all(`
       SELECT p.*, o.order_code, s.name as shop_name
       FROM payments p
       JOIN orders o ON p.order_id = o.id
       JOIN shops s ON o.shop_id = s.id
       WHERE p.customer_id = ?
       ORDER BY p.created_at DESC
-    `).all(req.user!.id);
+    `, req.user!.id);
     res.json({ payments });
-  });
+  }));
 
-  router.post('/payments/razorpay-order', authenticate, requireRole('customer'), async (req: AuthedRequest, res) => {
+  router.post('/payments/razorpay-order', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const amount = Number(req.body.amount);
     if (!amount || amount <= 0) {
       res.status(400).json({ error: 'Valid payment amount required.' });
@@ -672,9 +674,9 @@ export function createApiRouter() {
       amount: Math.round(amount * 100),
       currency: 'INR',
     });
-  });
+  }));
 
-  router.post('/orders', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
+  router.post('/orders', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
     const shopId = sanitizeText(req.body.shop_id, 60);
     const itemsInput = Array.isArray(req.body.items) ? req.body.items : [];
     const couponCode = sanitizeText(req.body.coupon_code, 40).toUpperCase();
@@ -694,7 +696,7 @@ export function createApiRouter() {
       return;
     }
 
-    const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(shopId) as Record<string, unknown> | undefined;
+    const shop = await db.get('SELECT * FROM shops WHERE id = ?', shopId) as Record<string, unknown> | undefined;
     if (!shop) {
       res.status(404).json({ error: 'Selected shop not found.' });
       return;
@@ -705,7 +707,7 @@ export function createApiRouter() {
     }
 
     try {
-      const createdOrderId = db.transaction(() => {
+      const createdOrderId = await db.transaction(async (tx) => {
         let subtotal = 0;
         const resolvedItems: Array<{
           product_id: string;
@@ -725,9 +727,7 @@ export function createApiRouter() {
             throw new Error('Invalid cart item quantity.');
           }
 
-          const product = db
-            .prepare('SELECT * FROM products WHERE id = ? AND shop_id = ?')
-            .get(productId, shopId) as Record<string, unknown> | undefined;
+          const product = await db.get('SELECT * FROM products WHERE id = ? AND shop_id = ?', productId, shopId) as Record<string, unknown> | undefined;
 
           if (!product) {
             throw new Error('One or more items do not belong to the selected shop.');
@@ -737,13 +737,11 @@ export function createApiRouter() {
           }
 
           // Atomic stock decrement preventing race conditions / negative stock
-          const stockResult = db
-            .prepare(`
+          const stockResult = await db.run(`
               UPDATE products
               SET stock_qty = stock_qty - ?, sales_count = sales_count + ?
               WHERE id = ? AND stock_qty >= ?
-            `)
-            .run(qty, qty, productId, qty);
+            `, qty, qty, productId, qty);
 
           if (stockResult.changes === 0) {
             throw new Error(`Insufficient stock for ${product.name} (only ${product.stock_qty} left).`);
@@ -769,9 +767,7 @@ export function createApiRouter() {
         let couponId: string | null = null;
 
         if (couponCode) {
-          const coupon = db
-            .prepare('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?')
-            .get(couponCode, shopId) as Record<string, unknown> | undefined;
+          const coupon = await db.get('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?', couponCode, shopId) as Record<string, unknown> | undefined;
 
           if (!coupon || !coupon.is_active) {
             throw new Error(`Coupon ${couponCode} is invalid or inactive.`);
@@ -787,9 +783,7 @@ export function createApiRouter() {
             throw new Error(`Minimum order ₹${coupon.min_order_value} required for ${couponCode}.`);
           }
 
-          const couponInc = db
-            .prepare('UPDATE coupons SET used_count = used_count + 1 WHERE id = ? AND used_count < usage_limit')
-            .run(coupon.id);
+          const couponInc = await db.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ? AND used_count < usage_limit', coupon.id);
           if (couponInc.changes === 0) {
             throw new Error(`Coupon ${couponCode} usage limit reached.`);
           }
@@ -809,7 +803,7 @@ export function createApiRouter() {
         const paymentStatus = paymentMethod === 'cod' ? 'pending' : 'paid';
         const txRef = paymentRef || (paymentMethod === 'cod' ? `cod_${orderCode}` : `${paymentMethod}_${crypto.randomUUID().slice(0, 10)}`);
 
-        db.prepare(`
+        await tx.run(`
           INSERT INTO orders (
             id, order_code, customer_id, shop_id, driver_id, subtotal, delivery_fee,
             tax_amount, discount_amount, coupon_id, coupon_code, final_amount,
@@ -817,8 +811,7 @@ export function createApiRouter() {
             delivery_address, delivery_lat, delivery_lng, customer_phone,
             delivery_proof_url, proof_verified, driver_accepted, created_at, updated_at
           ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'placed', ?, ?, ?, ?, '', 0, 0, ?, ?)
-        `).run(
-          orderId,
+        `, orderId,
           orderCode,
           req.user!.id,
           shopId,
@@ -837,16 +830,14 @@ export function createApiRouter() {
           deliveryLng,
           customerPhone,
           now,
-          now
-        );
-
-        const insertOrderItem = db.prepare(`
-          INSERT INTO order_items (id, order_id, product_id, product_name, variant, quantity, unit_price, original_price, total_price)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
+          now);
 
         for (const item of resolvedItems) {
-          insertOrderItem.run(
+          await tx.run(
+            `
+          INSERT INTO order_items (id, order_id, product_id, product_name, variant, quantity, unit_price, original_price, total_price)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
             `oi_${crypto.randomUUID().slice(0, 10)}`,
             orderId,
             item.product_id,
@@ -860,31 +851,29 @@ export function createApiRouter() {
         }
 
         if (couponId) {
-          db.prepare(`
+          await tx.run(`
             INSERT INTO coupon_redemptions (id, coupon_id, customer_id, order_id, redeemed_at)
             VALUES (?, ?, ?, ?, ?)
-          `).run(`cr_${crypto.randomUUID().slice(0, 10)}`, couponId, req.user!.id, orderId, now);
+          `, `cr_${crypto.randomUUID().slice(0, 10)}`, couponId, req.user!.id, orderId, now);
         }
 
-        db.prepare(`
+        await tx.run(`
           INSERT INTO payments (id, order_id, customer_id, amount, method, status, transaction_ref, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          `pay_${crypto.randomUUID().slice(0, 10)}`,
+        `, `pay_${crypto.randomUUID().slice(0, 10)}`,
           orderId,
           req.user!.id,
           finalAmount,
           paymentMethod,
           paymentStatus,
           txRef,
-          now
-        );
+          now);
 
         return orderId;
-      })();
+      });
 
-      const hydrated = hydrateOrder(createdOrderId)!;
-      notifyUser({
+      const hydrated = (await hydrateOrder(createdOrderId))!;
+      await notifyUser({
         userId: String(shop.owner_id),
         role: 'shop_owner',
         title: `New Order ${hydrated.order_code}`,
@@ -902,18 +891,16 @@ export function createApiRouter() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to place order.' });
     }
-  });
+  }));
 
-  router.get('/orders/my', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const rows = db
-      .prepare('SELECT id FROM orders WHERE customer_id = ? ORDER BY created_at DESC')
-      .all(req.user!.id) as Array<{ id: string }>;
-    const orders = rows.map((r) => hydrateOrder(r.id)).filter(Boolean);
+  router.get('/orders/my', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const rows = await db.all('SELECT id FROM orders WHERE customer_id = ? ORDER BY created_at DESC', req.user!.id) as Array<{ id: string }>;
+    const orders = (await Promise.all(rows.map((r) => hydrateOrder(r.id)))).filter(Boolean);
     res.json({ orders });
-  });
+  }));
 
-  router.get('/orders/:id', authenticate, (req: AuthedRequest, res) => {
-    const order = hydrateOrder(req.params.id) as Record<string, unknown> | null;
+  router.get('/orders/:id', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
+    const order = await hydrateOrder(req.params.id) as Record<string, unknown> | null;
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
       return;
@@ -930,12 +917,10 @@ export function createApiRouter() {
     }
 
     res.json({ order });
-  });
+  }));
 
-  router.post('/orders/:id/review', authenticate, requireRole('customer'), (req: AuthedRequest, res) => {
-    const order = db
-      .prepare('SELECT * FROM orders WHERE id = ? AND customer_id = ?')
-      .get(req.params.id, req.user!.id) as Record<string, unknown> | undefined;
+  router.post('/orders/:id/review', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id) as Record<string, unknown> | undefined;
 
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
@@ -948,35 +933,35 @@ export function createApiRouter() {
 
     const rating = Math.min(5, Math.max(1, Math.round(Number(req.body.rating) || 5)));
     const comment = sanitizeText(req.body.comment, 300) || 'Great instant delivery!';
-    const existing = db.prepare('SELECT id FROM reviews WHERE order_id = ?').get(order.id);
+    const existing = await db.get('SELECT id FROM reviews WHERE order_id = ?', order.id);
     if (existing) {
       res.status(409).json({ error: 'You have already reviewed this order.' });
       return;
     }
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO reviews (id, shop_id, customer_id, order_id, rating, comment, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(`rev_${crypto.randomUUID().slice(0, 10)}`, order.shop_id, req.user!.id, order.id, rating, comment, new Date().toISOString());
+    `, `rev_${crypto.randomUUID().slice(0, 10)}`, order.shop_id, req.user!.id, order.id, rating, comment, new Date().toISOString());
 
-    const avgRow = db.prepare('SELECT AVG(rating) as avg_rating FROM reviews WHERE shop_id = ?').get(order.shop_id) as {
+    const avgRow = await db.get('SELECT AVG(rating) as avg_rating FROM reviews WHERE shop_id = ?', order.shop_id) as {
       avg_rating: number;
     };
     if (avgRow?.avg_rating) {
-      db.prepare('UPDATE shops SET rating = ? WHERE id = ?').run(Math.round(avgRow.avg_rating * 10) / 10, order.shop_id);
+      await db.run('UPDATE shops SET rating = ? WHERE id = ?', Math.round(avgRow.avg_rating * 10) / 10, order.shop_id);
     }
 
     res.status(201).json({ ok: true });
-  });
+  }));
 
   // ---------------- SHOP OWNER PORTAL ----------------
-  router.get('/shop/me', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(req.user!.id) || null;
+  router.get('/shop/me', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT * FROM shops WHERE owner_id = ?', req.user!.id) || null;
     res.json({ shop });
-  });
+  }));
 
-  router.post('/shop/register', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(req.user!.id);
+  router.post('/shop/register', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const existing = await db.get('SELECT * FROM shops WHERE owner_id = ?', req.user!.id);
     if (existing) {
       res.status(409).json({ error: 'You already have a registered shop. Use profile update instead.' });
       return;
@@ -1006,14 +991,13 @@ export function createApiRouter() {
     const id = `shop_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO shops (
         id, owner_id, name, owner_name, phone, email, address, lat, lng,
         delivery_radius_km, image_url, opening_hours, closing_hours, is_open,
         category, rating, eta_mins, bank_account_name, bank_account_number, bank_ifsc, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 4.8, 12, ?, ?, ?, ?)
-    `).run(
-      id,
+    `, id,
       req.user!.id,
       name,
       owner_name,
@@ -1030,29 +1014,27 @@ export function createApiRouter() {
       bank_account_name,
       bank_account_number,
       bank_ifsc,
-      now
-    );
+      now);
 
-    const shop = db.prepare('SELECT * FROM shops WHERE id = ?').get(id);
+    const shop = await db.get('SELECT * FROM shops WHERE id = ?', id);
     res.status(201).json({ shop });
-  });
+  }));
 
-  router.put('/shop/profile', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT * FROM shops WHERE owner_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.put('/shop/profile', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT * FROM shops WHERE owner_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!shop) {
       res.status(404).json({ error: 'Please register your shop first.' });
       return;
     }
 
-    db.prepare(`
+    await db.run(`
       UPDATE shops SET
         name = ?, owner_name = ?, phone = ?, email = ?, address = ?,
         lat = ?, lng = ?, delivery_radius_km = ?, image_url = ?,
         opening_hours = ?, closing_hours = ?, is_open = ?, category = ?,
         bank_account_name = ?, bank_account_number = ?, bank_ifsc = ?
       WHERE id = ?
-    `).run(
-      sanitizeText(req.body.name, 100) || shop.name,
+    `, sanitizeText(req.body.name, 100) || shop.name,
       sanitizeText(req.body.owner_name, 80) || shop.owner_name,
       sanitizeText(req.body.phone, 24) || shop.phone,
       sanitizeText(req.body.email, 120) || shop.email,
@@ -1068,38 +1050,35 @@ export function createApiRouter() {
       req.body.bank_account_name !== undefined ? sanitizeText(req.body.bank_account_name, 100) : shop.bank_account_name,
       req.body.bank_account_number !== undefined ? sanitizeText(req.body.bank_account_number, 40) : shop.bank_account_number,
       req.body.bank_ifsc !== undefined ? sanitizeText(req.body.bank_ifsc, 20) : shop.bank_ifsc,
-      shop.id
-    );
+      shop.id);
 
-    const updated = db.prepare('SELECT * FROM shops WHERE id = ?').get(shop.id);
+    const updated = await db.get('SELECT * FROM shops WHERE id = ?', shop.id);
     res.json({ shop: updated });
-  });
+  }));
 
-  router.get('/shop/customers', authenticate, requireRole('shop_owner'), (_req, res) => {
-    const customers = db
-      .prepare("SELECT id, name, email, phone, created_at FROM users WHERE role = 'customer' ORDER BY name ASC")
-      .all();
+  router.get('/shop/customers', authenticate, requireRole('shop_owner'), asyncHandler(async (_req, res) => {
+    const customers = await db.all("SELECT id, name, email, phone, created_at FROM users WHERE role = 'customer' ORDER BY name ASC");
     res.json({ customers });
-  });
+  }));
 
-  router.get('/shop/products', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.get('/shop/products', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.json({ products: [] });
       return;
     }
-    const products = db.prepare(`
+    const products = await db.all(`
       SELECT p.*, c.name as category_name
       FROM products p
       JOIN categories c ON p.category_id = c.id
       WHERE p.shop_id = ?
       ORDER BY p.created_at DESC
-    `).all(shop.id);
+    `, shop.id);
     res.json({ products });
-  });
+  }));
 
-  router.post('/shop/products', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.post('/shop/products', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.status(400).json({ error: 'Register your shop before adding products.' });
       return;
@@ -1125,13 +1104,12 @@ export function createApiRouter() {
     const id = `prod_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO products (
         id, shop_id, category_id, name, description, selling_price, original_price,
         stock_qty, is_available, variants_json, images_json, sales_count, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-    `).run(
-      id,
+    `, id,
       shop.id,
       category_id,
       name,
@@ -1142,20 +1120,19 @@ export function createApiRouter() {
       is_available,
       JSON.stringify(variants),
       JSON.stringify(images),
-      now
-    );
+      now);
 
-    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
+    const product = await db.get('SELECT * FROM products WHERE id = ?', id);
     res.status(201).json({ product });
-  });
+  }));
 
-  router.put('/shop/products/:id', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.put('/shop/products/:id', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.status(403).json({ error: 'Shop not found.' });
       return;
     }
-    const existing = db.prepare('SELECT * FROM products WHERE id = ? AND shop_id = ?').get(req.params.id, shop.id) as
+    const existing = await db.get('SELECT * FROM products WHERE id = ? AND shop_id = ?', req.params.id, shop.id) as
       | Record<string, unknown>
       | undefined;
     if (!existing) {
@@ -1166,13 +1143,12 @@ export function createApiRouter() {
     const selling_price = req.body.selling_price !== undefined ? Number(req.body.selling_price) : Number(existing.selling_price);
     const original_price = req.body.original_price !== undefined ? Number(req.body.original_price) : Number(existing.original_price);
 
-    db.prepare(`
+    await db.run(`
       UPDATE products SET
         name = ?, description = ?, category_id = ?, selling_price = ?, original_price = ?,
         stock_qty = ?, is_available = ?, variants_json = ?, images_json = ?
       WHERE id = ? AND shop_id = ?
-    `).run(
-      sanitizeText(req.body.name, 120) || existing.name,
+    `, sanitizeText(req.body.name, 120) || existing.name,
       req.body.description !== undefined ? sanitizeText(req.body.description, 500) : existing.description,
       sanitizeText(req.body.category_id, 60) || existing.category_id,
       selling_price,
@@ -1182,45 +1158,44 @@ export function createApiRouter() {
       Array.isArray(req.body.variants) ? JSON.stringify(req.body.variants) : existing.variants_json,
       Array.isArray(req.body.images) ? JSON.stringify(req.body.images) : existing.images_json,
       existing.id,
-      shop.id
-    );
+      shop.id);
 
-    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(existing.id);
+    const product = await db.get('SELECT * FROM products WHERE id = ?', existing.id);
     res.json({ product });
-  });
+  }));
 
-  router.delete('/shop/products/:id', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.delete('/shop/products/:id', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.status(403).json({ error: 'Shop not found.' });
       return;
     }
-    const orderItemRef = db.prepare('SELECT id FROM order_items WHERE product_id = ? LIMIT 1').get(req.params.id);
+    const orderItemRef = await db.get('SELECT id FROM order_items WHERE product_id = ? LIMIT 1', req.params.id);
     if (orderItemRef) {
       // Soft-disable if referenced by historical orders
-      db.prepare('UPDATE products SET is_available = 0, stock_qty = 0 WHERE id = ? AND shop_id = ?').run(req.params.id, shop.id);
+      await db.run('UPDATE products SET is_available = 0, stock_qty = 0 WHERE id = ? AND shop_id = ?', req.params.id, shop.id);
       res.json({ ok: true, archived: true });
       return;
     }
-    db.prepare('DELETE FROM products WHERE id = ? AND shop_id = ?').run(req.params.id, shop.id);
+    await db.run('DELETE FROM products WHERE id = ? AND shop_id = ?', req.params.id, shop.id);
     res.json({ ok: true });
-  });
+  }));
 
   // Shop Owner Category Management
-  router.get('/shop/categories', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.get('/shop/categories', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     const shopId = shop?.id || '';
-    const categories = db.prepare(`
+    const categories = await db.all(`
       SELECT c.*,
         (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id) as total_products,
         (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.shop_id = ?) as my_shop_products
       FROM categories c
       ORDER BY c.sort_order ASC, c.name ASC
-    `).all(shopId);
+    `, shopId);
     res.json({ categories });
-  });
+  }));
 
-  router.post('/shop/categories', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
+  router.post('/shop/categories', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const name = sanitizeText(req.body.name, 60);
     if (name.length < 2) {
       res.status(400).json({ error: 'Category name must be at least 2 characters.' });
@@ -1233,35 +1208,31 @@ export function createApiRouter() {
       .replace(/^-+|-+$/g, '');
     const slug = baseSlug || `cat-${crypto.randomUUID().slice(0, 6)}`;
 
-    const duplicate = db
-      .prepare('SELECT id FROM categories WHERE lower(name) = ? OR slug = ?')
-      .get(name.toLowerCase(), slug);
+    const duplicate = await db.get('SELECT id FROM categories WHERE lower(name) = ? OR slug = ?', name.toLowerCase(), slug);
     if (duplicate) {
       res.status(409).json({ error: `Category "${name}" already exists.` });
       return;
     }
 
-    const maxOrderRow = db.prepare('SELECT COALESCE(MAX(sort_order), 0) as max_order FROM categories').get() as {
+    const maxOrderRow = await db.get('SELECT COALESCE(MAX(sort_order), 0) as max_order FROM categories') as {
       max_order: number;
     };
     const id = `cat_${crypto.randomUUID().slice(0, 10)}`;
-    db.prepare('INSERT INTO categories (id, name, slug, sort_order) VALUES (?, ?, ?, ?)').run(
-      id,
+    await db.run('INSERT INTO categories (id, name, slug, sort_order) VALUES (?, ?, ?, ?)', id,
       name,
       slug,
-      (maxOrderRow?.max_order || 0) + 1
-    );
+      (maxOrderRow?.max_order || 0) + 1);
 
-    const category = db.prepare('SELECT *, 0 as total_products, 0 as my_shop_products FROM categories WHERE id = ?').get(id);
+    const category = await db.get('SELECT *, 0 as total_products, 0 as my_shop_products FROM categories WHERE id = ?', id);
     const io = getSocketServer();
     if (io) io.emit('categories:updated', { action: 'created', category });
     res.status(201).json({ category });
-  });
+  }));
 
-  router.delete('/shop/categories/:id', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.delete('/shop/categories/:id', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     const categoryId = req.params.id;
-    const existing = db.prepare('SELECT * FROM categories WHERE id = ?').get(categoryId) as
+    const existing = await db.get('SELECT * FROM categories WHERE id = ?', categoryId) as
       | { id: string; name: string }
       | undefined;
     if (!existing) {
@@ -1269,19 +1240,17 @@ export function createApiRouter() {
       return;
     }
 
-    const totalCategories = (db.prepare('SELECT COUNT(*) as c FROM categories').get() as { c: number }).c;
-    if (totalCategories <= 1) {
+    const totalCategories = (await db.get('SELECT COUNT(*) as c FROM categories') as { c: number }).c;
+    if (Number(totalCategories) <= 1) {
       res.status(400).json({ error: 'At least one category must remain in the platform.' });
       return;
     }
 
     const otherShopCount = shop
       ? (
-          db
-            .prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ? AND shop_id != ?')
-            .get(categoryId, shop.id) as { c: number }
+          await db.get('SELECT COUNT(*) as c FROM products WHERE category_id = ? AND shop_id != ?', categoryId, shop.id) as { c: number }
         ).c
-      : (db.prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ?').get(categoryId) as { c: number }).c;
+      : (await db.get('SELECT COUNT(*) as c FROM products WHERE category_id = ?', categoryId) as { c: number }).c;
 
     if (otherShopCount > 0) {
       res.status(409).json({
@@ -1292,9 +1261,7 @@ export function createApiRouter() {
 
     const myCount = shop
       ? (
-          db
-            .prepare('SELECT COUNT(*) as c FROM products WHERE category_id = ? AND shop_id = ?')
-            .get(categoryId, shop.id) as { c: number }
+          await db.get('SELECT COUNT(*) as c FROM products WHERE category_id = ? AND shop_id = ?', categoryId, shop.id) as { c: number }
         ).c
       : 0;
 
@@ -1314,49 +1281,47 @@ export function createApiRouter() {
         res.status(400).json({ error: 'Replacement category must be different from the deleted category.' });
         return;
       }
-      const targetCat = db.prepare('SELECT id FROM categories WHERE id = ?').get(reassignTo);
+      const targetCat = await db.get('SELECT id FROM categories WHERE id = ?', reassignTo);
       if (!targetCat) {
         res.status(404).json({ error: 'Selected replacement category does not exist.' });
         return;
       }
     }
 
-    db.transaction(() => {
+    await db.transaction(async (tx) => {
       if (myCount > 0 && reassignTo && shop) {
-        db.prepare('UPDATE products SET category_id = ? WHERE category_id = ? AND shop_id = ?').run(
-          reassignTo,
+        await tx.run('UPDATE products SET category_id = ? WHERE category_id = ? AND shop_id = ?', reassignTo,
           categoryId,
-          shop.id
-        );
+          shop.id);
       }
-      db.prepare('DELETE FROM categories WHERE id = ?').run(categoryId);
-    })();
+      await tx.run('DELETE FROM categories WHERE id = ?', categoryId);
+    });
 
     const io = getSocketServer();
     if (io) io.emit('categories:updated', { action: 'deleted', categoryId });
     res.json({ ok: true });
-  });
+  }));
 
   // Shop Owner Coupons
-  router.get('/shop/coupons', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.get('/shop/coupons', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.json({ coupons: [] });
       return;
     }
-    const coupons = db.prepare(`
+    const coupons = await db.all(`
       SELECT c.*, u.name as target_customer_name, u.email as target_customer_email,
         (SELECT COUNT(*) FROM coupon_redemptions cr WHERE cr.coupon_id = c.id) as redemption_count
       FROM coupons c
       LEFT JOIN users u ON c.target_customer_id = u.id
       WHERE c.shop_id = ?
       ORDER BY c.created_at DESC
-    `).all(shop.id);
+    `, shop.id);
     res.json({ coupons });
-  });
+  }));
 
-  router.post('/shop/coupons', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id, name FROM shops WHERE owner_id = ?').get(req.user!.id) as
+  router.post('/shop/coupons', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id, name FROM shops WHERE owner_id = ?', req.user!.id) as
       | { id: string; name: string }
       | undefined;
     if (!shop) {
@@ -1382,7 +1347,7 @@ export function createApiRouter() {
       return;
     }
 
-    const exists = db.prepare('SELECT id FROM coupons WHERE shop_id = ? AND upper(code) = ?').get(shop.id, code);
+    const exists = await db.get('SELECT id FROM coupons WHERE shop_id = ? AND upper(code) = ?', shop.id, code);
     if (exists) {
       res.status(409).json({ error: `Coupon code ${code} already exists in your shop.` });
       return;
@@ -1391,13 +1356,12 @@ export function createApiRouter() {
     const id = `cpn_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO coupons (
         id, shop_id, code, type, target_customer_id, discount_percent,
         max_discount, min_order_value, expiry_date, usage_limit, used_count, is_active, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)
-    `).run(
-      id,
+    `, id,
       shop.id,
       code,
       type,
@@ -1407,11 +1371,10 @@ export function createApiRouter() {
       min_order_value,
       expiry_date,
       usage_limit,
-      now
-    );
+      now);
 
     if (type === 'personalized' && target_customer_id) {
-      notifyUser({
+      await notifyUser({
         userId: target_customer_id,
         role: 'customer',
         title: `Exclusive Offer from ${shop.name}`,
@@ -1420,57 +1383,51 @@ export function createApiRouter() {
       });
     }
 
-    const coupon = db.prepare('SELECT * FROM coupons WHERE id = ?').get(id);
+    const coupon = await db.get('SELECT * FROM coupons WHERE id = ?', id);
     res.status(201).json({ coupon });
-  });
+  }));
 
-  router.patch('/shop/coupons/:id', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.patch('/shop/coupons/:id', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.status(403).json({ error: 'Shop not found.' });
       return;
     }
-    db.prepare('UPDATE coupons SET is_active = ? WHERE id = ? AND shop_id = ?').run(
-      req.body.is_active ? 1 : 0,
+    await db.run('UPDATE coupons SET is_active = ? WHERE id = ? AND shop_id = ?', req.body.is_active ? 1 : 0,
       req.params.id,
-      shop.id
-    );
+      shop.id);
     res.json({ ok: true });
-  });
+  }));
 
-  router.delete('/shop/coupons/:id', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.delete('/shop/coupons/:id', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.status(403).json({ error: 'Shop not found.' });
       return;
     }
-    db.prepare('DELETE FROM coupons WHERE id = ? AND shop_id = ?').run(req.params.id, shop.id);
+    await db.run('DELETE FROM coupons WHERE id = ? AND shop_id = ?', req.params.id, shop.id);
     res.json({ ok: true });
-  });
+  }));
 
   // Shop Owner Orders & Driver Assignment
-  router.get('/shop/orders', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.get('/shop/orders', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.json({ orders: [] });
       return;
     }
-    const rows = db
-      .prepare('SELECT id FROM orders WHERE shop_id = ? ORDER BY created_at DESC')
-      .all(shop.id) as Array<{ id: string }>;
-    const orders = rows.map((r) => hydrateOrder(r.id)).filter(Boolean);
+    const rows = await db.all('SELECT id FROM orders WHERE shop_id = ? ORDER BY created_at DESC', shop.id) as Array<{ id: string }>;
+    const orders = (await Promise.all(rows.map((r) => hydrateOrder(r.id)))).filter(Boolean);
     res.json({ orders });
-  });
+  }));
 
-  router.get('/shop/drivers/available', authenticate, requireRole('shop_owner'), (_req, res) => {
-    const drivers = db
-      .prepare("SELECT * FROM drivers WHERE verification_status = 'verified' ORDER BY is_online DESC, total_deliveries DESC")
-      .all();
+  router.get('/shop/drivers/available', authenticate, requireRole('shop_owner'), asyncHandler(async (_req, res) => {
+    const drivers = await db.all("SELECT * FROM drivers WHERE verification_status = 'verified' ORDER BY is_online DESC, total_deliveries DESC");
     res.json({ drivers });
-  });
+  }));
 
-  router.patch('/shop/orders/:id/status', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id, name, owner_id FROM shops WHERE owner_id = ?').get(req.user!.id) as
+  router.patch('/shop/orders/:id/status', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id, name, owner_id FROM shops WHERE owner_id = ?', req.user!.id) as
       | { id: string; name: string; owner_id: string }
       | undefined;
     if (!shop) {
@@ -1478,7 +1435,7 @@ export function createApiRouter() {
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND shop_id = ?').get(req.params.id, shop.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND shop_id = ?', req.params.id, shop.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -1496,21 +1453,21 @@ export function createApiRouter() {
     const now = new Date().toISOString();
     if (nextStatus === 'rejected') {
       // Restore stock when shop rejects placed order
-      db.transaction(() => {
-        const items = db.prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?').all(order.id) as Array<{
+      await db.transaction(async (tx) => {
+        const items = await tx.all('SELECT product_id, quantity FROM order_items WHERE order_id = ?', order.id) as Array<{
           product_id: string;
           quantity: number;
         }>;
         for (const item of items) {
-          db.prepare('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?').run(item.quantity, item.product_id);
+          await tx.run('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?', item.quantity, item.product_id);
         }
-        db.prepare('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?').run('rejected', now, order.id);
-      })();
+        await tx.run('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?', 'rejected', now, order.id);
+      });
     } else {
-      db.prepare('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?').run(nextStatus, now, order.id);
+      await db.run('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?', nextStatus, now, order.id);
     }
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
     const labels: Record<string, string> = {
       accepted: 'accepted your order',
       preparing: 'started packing your order',
@@ -1518,7 +1475,7 @@ export function createApiRouter() {
       rejected: 'could not fulfill your order (stock restored)',
     };
 
-    notifyUser({
+    await notifyUser({
       userId: String(order.customer_id),
       role: 'customer',
       title: `Order ${order.order_code} Update`,
@@ -1532,10 +1489,10 @@ export function createApiRouter() {
     });
 
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.post('/shop/orders/:id/assign-driver', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id, name, owner_id FROM shops WHERE owner_id = ?').get(req.user!.id) as
+  router.post('/shop/orders/:id/assign-driver', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id, name, owner_id FROM shops WHERE owner_id = ?', req.user!.id) as
       | { id: string; name: string; owner_id: string }
       | undefined;
     if (!shop) {
@@ -1543,7 +1500,7 @@ export function createApiRouter() {
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND shop_id = ?').get(req.params.id, shop.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND shop_id = ?', req.params.id, shop.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -1556,21 +1513,21 @@ export function createApiRouter() {
     }
 
     const driverId = sanitizeText(req.body.driver_id, 60);
-    const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driverId) as Record<string, unknown> | undefined;
+    const driver = await db.get('SELECT * FROM drivers WHERE id = ?', driverId) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Selected driver not found.' });
       return;
     }
 
     const now = new Date().toISOString();
-    db.prepare(`
+    await db.run(`
       UPDATE orders SET driver_id = ?, order_status = 'driver_assigned', driver_accepted = 0, updated_at = ?
       WHERE id = ?
-    `).run(driver.id, now, order.id);
+    `, driver.id, now, order.id);
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
 
-    notifyUser({
+    await notifyUser({
       userId: String(driver.user_id),
       role: 'driver',
       title: `New Delivery Request: ${order.order_code}`,
@@ -1579,7 +1536,7 @@ export function createApiRouter() {
       relatedOrderId: String(order.id),
     });
 
-    notifyUser({
+    await notifyUser({
       userId: String(order.customer_id),
       role: 'customer',
       title: `Driver Assigned for ${order.order_code}`,
@@ -1597,17 +1554,17 @@ export function createApiRouter() {
     });
 
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.post('/shop/orders/:id/verify-proof', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id, owner_id FROM shops WHERE owner_id = ?').get(req.user!.id) as
+  router.post('/shop/orders/:id/verify-proof', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id, owner_id FROM shops WHERE owner_id = ?', req.user!.id) as
       | { id: string; owner_id: string }
       | undefined;
     if (!shop) {
       res.status(403).json({ error: 'Shop not found.' });
       return;
     }
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND shop_id = ?').get(req.params.id, shop.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND shop_id = ?', req.params.id, shop.id) as
       | Record<string, unknown>
       | undefined;
     if (!order || !order.delivery_proof_url) {
@@ -1616,18 +1573,18 @@ export function createApiRouter() {
     }
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE orders SET proof_verified = 1, updated_at = ? WHERE id = ?').run(now, order.id);
-    db.prepare('UPDATE delivery_proofs SET verified_by_shop = 1, verified_at = ? WHERE order_id = ?').run(now, order.id);
+    await db.run('UPDATE orders SET proof_verified = 1, updated_at = ? WHERE id = ?', now, order.id);
+    await db.run('UPDATE delivery_proofs SET verified_by_shop = 1, verified_at = ? WHERE order_id = ?', now, order.id);
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
     emitOrderUpdate(String(order.id), String(order.customer_id), shop.owner_id, hydrated.driver_user_id as string | null, {
       order: hydrated,
     });
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.get('/shop/analytics', authenticate, requireRole('shop_owner'), (req: AuthedRequest, res) => {
-    const shop = db.prepare('SELECT id FROM shops WHERE owner_id = ?').get(req.user!.id) as { id: string } | undefined;
+  router.get('/shop/analytics', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
     if (!shop) {
       res.json({
         total_sales: 0,
@@ -1644,8 +1601,7 @@ export function createApiRouter() {
     }
 
     const todayPrefix = new Date().toISOString().slice(0, 10);
-    const salesAgg = db
-      .prepare(`
+    const salesAgg = await db.get(`
         SELECT
           COALESCE(SUM(CASE WHEN order_status NOT IN ('rejected', 'cancelled') THEN final_amount ELSE 0 END), 0) as total_sales,
           COALESCE(SUM(CASE WHEN order_status NOT IN ('rejected', 'cancelled') AND substr(created_at, 1, 10) = ? THEN final_amount ELSE 0 END), 0) as today_revenue,
@@ -1654,26 +1610,19 @@ export function createApiRouter() {
           SUM(CASE WHEN order_status = 'delivered' THEN 1 ELSE 0 END) as completed_orders,
           COUNT(DISTINCT customer_id) as unique_customers
         FROM orders WHERE shop_id = ?
-      `)
-      .get(todayPrefix, shop.id) as Record<string, number>;
+      `, todayPrefix, shop.id) as Record<string, number>;
 
-    const bestSelling = db
-      .prepare('SELECT id, name, selling_price, stock_qty, sales_count, images_json FROM products WHERE shop_id = ? ORDER BY sales_count DESC LIMIT 5')
-      .all(shop.id);
+    const bestSelling = await db.all('SELECT id, name, selling_price, stock_qty, sales_count, images_json FROM products WHERE shop_id = ? ORDER BY sales_count DESC LIMIT 5', shop.id);
 
-    const lowStock = db
-      .prepare('SELECT id, name, stock_qty, selling_price FROM products WHERE shop_id = ? AND stock_qty <= 10 ORDER BY stock_qty ASC')
-      .all(shop.id);
+    const lowStock = await db.all('SELECT id, name, stock_qty, selling_price FROM products WHERE shop_id = ? AND stock_qty <= 10 ORDER BY stock_qty ASC', shop.id);
 
-    const couponStats = db
-      .prepare(`
+    const couponStats = await db.all(`
         SELECT c.code, c.type, c.discount_percent, c.used_count, c.usage_limit, u.name as target_customer_name
         FROM coupons c
         LEFT JOIN users u ON c.target_customer_id = u.id
         WHERE c.shop_id = ?
         ORDER BY c.used_count DESC
-      `)
-      .all(shop.id);
+      `, shop.id);
 
     res.json({
       total_sales: Math.round((salesAgg.total_sales || 0) * 100) / 100,
@@ -1686,16 +1635,16 @@ export function createApiRouter() {
       low_stock: lowStock,
       coupon_stats: couponStats,
     });
-  });
+  }));
 
   // ---------------- DELIVERY DRIVER PORTAL ----------------
-  router.get('/driver/me', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) || null;
+  router.get('/driver/me', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) || null;
     res.json({ driver });
-  });
+  }));
 
-  router.post('/driver/register', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const existing = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id);
+  router.post('/driver/register', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const existing = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id);
     if (existing) {
       res.status(409).json({ error: 'Driver profile already exists.' });
       return;
@@ -1718,59 +1667,53 @@ export function createApiRouter() {
     const id = `drv_${crypto.randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
 
-    db.prepare(`
+    await db.run(`
       INSERT INTO drivers (
         id, user_id, full_name, phone, email, avatar_url, license_number,
         vehicle_type, vehicle_number, verification_status, is_online, today_earnings,
         total_deliveries, current_lat, current_lng, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', 1, 0, 0, 12.9735, 77.6352, ?)
-    `).run(id, req.user!.id, full_name, phone, email, avatar_url, license_number, vehicle_type, vehicle_number, now);
+    `, id, req.user!.id, full_name, phone, email, avatar_url, license_number, vehicle_type, vehicle_number, now);
 
-    const driver = db.prepare('SELECT * FROM drivers WHERE id = ?').get(id);
+    const driver = await db.get('SELECT * FROM drivers WHERE id = ?', id);
     res.status(201).json({ driver });
-  });
+  }));
 
-  router.patch('/driver/online', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.patch('/driver/online', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Complete driver registration first.' });
       return;
     }
     const is_online = req.body.is_online ? 1 : 0;
-    db.prepare('UPDATE drivers SET is_online = ? WHERE id = ?').run(is_online, driver.id);
-    const updated = db.prepare('SELECT * FROM drivers WHERE id = ?').get(driver.id);
+    await db.run('UPDATE drivers SET is_online = ? WHERE id = ?', is_online, driver.id);
+    const updated = await db.get('SELECT * FROM drivers WHERE id = ?', driver.id);
     res.json({ driver: updated });
-  });
+  }));
 
-  router.get('/driver/deliveries', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.get('/driver/deliveries', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.json({ driver: null, assigned: [], available_requests: [], completed: [] });
       return;
     }
 
-    const assignedRows = db
-      .prepare("SELECT id FROM orders WHERE driver_id = ? AND order_status NOT IN ('delivered', 'cancelled', 'rejected') ORDER BY updated_at DESC")
-      .all(driver.id) as Array<{ id: string }>;
+    const assignedRows = await db.all("SELECT id FROM orders WHERE driver_id = ? AND order_status NOT IN ('delivered', 'cancelled', 'rejected') ORDER BY updated_at DESC", driver.id) as Array<{ id: string }>;
 
-    const availableRows = db
-      .prepare("SELECT id FROM orders WHERE driver_id IS NULL AND order_status = 'ready_for_pickup' ORDER BY updated_at DESC")
-      .all() as Array<{ id: string }>;
+    const availableRows = await db.all("SELECT id FROM orders WHERE driver_id IS NULL AND order_status = 'ready_for_pickup' ORDER BY updated_at DESC") as Array<{ id: string }>;
 
-    const completedRows = db
-      .prepare("SELECT id FROM orders WHERE driver_id = ? AND order_status = 'delivered' ORDER BY updated_at DESC LIMIT 20")
-      .all(driver.id) as Array<{ id: string }>;
+    const completedRows = await db.all("SELECT id FROM orders WHERE driver_id = ? AND order_status = 'delivered' ORDER BY updated_at DESC LIMIT 20", driver.id) as Array<{ id: string }>;
 
     res.json({
       driver,
-      assigned: assignedRows.map((r) => hydrateOrder(r.id)).filter(Boolean),
-      available_requests: availableRows.map((r) => hydrateOrder(r.id)).filter(Boolean),
-      completed: completedRows.map((r) => hydrateOrder(r.id)).filter(Boolean),
+      assigned: (await Promise.all(assignedRows.map((r) => hydrateOrder(r.id)))).filter(Boolean),
+      available_requests: (await Promise.all(availableRows.map((r) => hydrateOrder(r.id)))).filter(Boolean),
+      completed: (await Promise.all(completedRows.map((r) => hydrateOrder(r.id)))).filter(Boolean),
     });
-  });
+  }));
 
-  router.post('/driver/deliveries/:id/claim', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.post('/driver/deliveries/:id/claim', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
       return;
@@ -1780,37 +1723,35 @@ export function createApiRouter() {
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+    const order = await db.get('SELECT * FROM orders WHERE id = ?', req.params.id) as Record<string, unknown> | undefined;
     if (!order || order.driver_id || order.order_status !== 'ready_for_pickup') {
       res.status(400).json({ error: 'This delivery request is no longer available.' });
       return;
     }
 
     const now = new Date().toISOString();
-    const resClaim = db
-      .prepare("UPDATE orders SET driver_id = ?, order_status = 'driver_assigned', driver_accepted = 1, updated_at = ? WHERE id = ? AND driver_id IS NULL")
-      .run(driver.id, now, order.id);
+    const resClaim = await db.run("UPDATE orders SET driver_id = ?, order_status = 'driver_assigned', driver_accepted = 1, updated_at = ? WHERE id = ? AND driver_id IS NULL", driver.id, now, order.id);
 
     if (resClaim.changes === 0) {
       res.status(409).json({ error: 'Another driver just claimed this order.' });
       return;
     }
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
     emitOrderUpdate(String(order.id), String(order.customer_id), String(hydrated.shop_owner_id), String(driver.user_id), {
       order: hydrated,
     });
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.post('/driver/deliveries/:id/respond', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.post('/driver/deliveries/:id/respond', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND driver_id = ?').get(req.params.id, driver.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND driver_id = ?', req.params.id, driver.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -1822,15 +1763,13 @@ export function createApiRouter() {
     const now = new Date().toISOString();
 
     if (action === 'reject') {
-      db.prepare("UPDATE orders SET driver_id = NULL, driver_accepted = 0, order_status = 'ready_for_pickup', updated_at = ? WHERE id = ?").run(
-        now,
-        order.id
-      );
-      const shop = db.prepare('SELECT owner_id, name FROM shops WHERE id = ?').get(order.shop_id) as {
+      await db.run("UPDATE orders SET driver_id = NULL, driver_accepted = 0, order_status = 'ready_for_pickup', updated_at = ? WHERE id = ?", now,
+        order.id);
+      const shop = await db.get('SELECT owner_id, name FROM shops WHERE id = ?', order.shop_id) as {
         owner_id: string;
         name: string;
       };
-      notifyUser({
+      await notifyUser({
         userId: shop.owner_id,
         role: 'shop_owner',
         title: `Driver Declined ${order.order_code}`,
@@ -1838,28 +1777,28 @@ export function createApiRouter() {
         type: 'driver_rejected',
         relatedOrderId: String(order.id),
       });
-      const hydrated = hydrateOrder(String(order.id))!;
+      const hydrated = (await hydrateOrder(String(order.id)))!;
       emitOrderUpdate(String(order.id), String(order.customer_id), shop.owner_id, null, { order: hydrated });
       res.json({ ok: true, rejected: true });
       return;
     }
 
-    db.prepare('UPDATE orders SET driver_accepted = 1, updated_at = ? WHERE id = ?').run(now, order.id);
-    const hydrated = hydrateOrder(String(order.id))!;
+    await db.run('UPDATE orders SET driver_accepted = 1, updated_at = ? WHERE id = ?', now, order.id);
+    const hydrated = (await hydrateOrder(String(order.id)))!;
     emitOrderUpdate(String(order.id), String(order.customer_id), String(hydrated.shop_owner_id), String(driver.user_id), {
       order: hydrated,
     });
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.patch('/driver/deliveries/:id/status', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.patch('/driver/deliveries/:id/status', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND driver_id = ?').get(req.params.id, driver.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND driver_id = ?', req.params.id, driver.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -1895,26 +1834,24 @@ export function createApiRouter() {
 
     const now = new Date().toISOString();
     if (nextStatus === 'delivered') {
-      db.transaction(() => {
-        db.prepare(`
+      await db.transaction(async (tx) => {
+        await tx.run(`
           UPDATE orders SET order_status = 'delivered', payment_status = 'paid', updated_at = ? WHERE id = ?
-        `).run(now, order.id);
+        `, now, order.id);
 
-        db.prepare(`UPDATE payments SET status = 'paid' WHERE order_id = ?`).run(order.id);
+        await tx.run(`UPDATE payments SET status = 'paid' WHERE order_id = ?`, order.id);
 
-        db.prepare(`
+        await tx.run(`
           UPDATE drivers SET today_earnings = today_earnings + 45, total_deliveries = total_deliveries + 1 WHERE id = ?
-        `).run(driver.id);
-      })();
+        `, driver.id);
+      });
     } else {
-      db.prepare('UPDATE orders SET order_status = ?, driver_accepted = 1, updated_at = ? WHERE id = ?').run(
-        nextStatus,
+      await db.run('UPDATE orders SET order_status = ?, driver_accepted = 1, updated_at = ? WHERE id = ?', nextStatus,
         now,
-        order.id
-      );
+        order.id);
     }
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
     const statusMessages: Record<string, string> = {
       reached_shop: `${driver.full_name} reached the shop to pick up your order.`,
       picked_up: `${driver.full_name} picked up your order from the shop.`,
@@ -1924,7 +1861,7 @@ export function createApiRouter() {
     };
 
     if (statusMessages[nextStatus]) {
-      notifyUser({
+      await notifyUser({
         userId: String(order.customer_id),
         role: 'customer',
         title: `Order ${order.order_code}`,
@@ -1935,7 +1872,7 @@ export function createApiRouter() {
     }
 
     if (nextStatus === 'delivered') {
-      notifyUser({
+      await notifyUser({
         userId: String(hydrated.shop_owner_id),
         role: 'shop_owner',
         title: `Order ${order.order_code} Delivered`,
@@ -1951,16 +1888,16 @@ export function createApiRouter() {
     });
 
     res.json({ order: hydrated });
-  });
+  }));
 
-  router.post('/driver/deliveries/:id/location', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.post('/driver/deliveries/:id/location', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND driver_id = ?').get(req.params.id, driver.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND driver_id = ?', req.params.id, driver.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -1982,16 +1919,16 @@ export function createApiRouter() {
     }
 
     const now = new Date().toISOString();
-    db.prepare('UPDATE drivers SET current_lat = ?, current_lng = ? WHERE id = ?').run(lat, lng, driver.id);
-    db.prepare(`
+    await db.run('UPDATE drivers SET current_lat = ?, current_lng = ? WHERE id = ?', lat, lng, driver.id);
+    await db.run(`
       INSERT INTO driver_locations (id, driver_id, order_id, lat, lng, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(`loc_${crypto.randomUUID().slice(0, 10)}`, driver.id, order.id, lat, lng, now);
+    `, `loc_${crypto.randomUUID().slice(0, 10)}`, driver.id, order.id, lat, lng, now);
 
     const dist = haversineKm(lat, lng, Number(order.delivery_lat), Number(order.delivery_lng));
     const eta_mins = Math.max(1, Math.round((dist / 22) * 60 + 1));
 
-    const shop = db.prepare('SELECT owner_id FROM shops WHERE id = ?').get(order.shop_id) as { owner_id: string };
+    const shop = await db.get('SELECT owner_id FROM shops WHERE id = ?', order.shop_id) as { owner_id: string };
     const io = getSocketServer();
     if (io) {
       const payload = {
@@ -2009,16 +1946,16 @@ export function createApiRouter() {
     }
 
     res.json({ ok: true, lat, lng, eta_mins, distance_km: dist });
-  });
+  }));
 
-  router.post('/driver/deliveries/:id/proof', authenticate, requireRole('driver'), (req: AuthedRequest, res) => {
-    const driver = db.prepare('SELECT * FROM drivers WHERE user_id = ?').get(req.user!.id) as Record<string, unknown> | undefined;
+  router.post('/driver/deliveries/:id/proof', authenticate, requireRole('driver'), asyncHandler(async (req: AuthedRequest, res) => {
+    const driver = await db.get('SELECT * FROM drivers WHERE user_id = ?', req.user!.id) as Record<string, unknown> | undefined;
     if (!driver) {
       res.status(404).json({ error: 'Driver profile not found.' });
       return;
     }
 
-    const order = db.prepare('SELECT * FROM orders WHERE id = ? AND driver_id = ?').get(req.params.id, driver.id) as
+    const order = await db.get('SELECT * FROM orders WHERE id = ? AND driver_id = ?', req.params.id, driver.id) as
       | Record<string, unknown>
       | undefined;
     if (!order) {
@@ -2033,18 +1970,18 @@ export function createApiRouter() {
     }
 
     const now = new Date().toISOString();
-    db.transaction(() => {
-      db.prepare('UPDATE orders SET delivery_proof_url = ?, updated_at = ? WHERE id = ?').run(imageUrl, now, order.id);
-      db.prepare(`
+    await db.transaction(async (tx) => {
+      await tx.run('UPDATE orders SET delivery_proof_url = ?, updated_at = ? WHERE id = ?', imageUrl, now, order.id);
+      await tx.run(`
         INSERT INTO delivery_proofs (id, order_id, driver_id, image_url, verified_by_shop, uploaded_at)
         VALUES (?, ?, ?, ?, 0, ?)
         ON CONFLICT(order_id) DO UPDATE SET image_url = excluded.image_url, uploaded_at = excluded.uploaded_at
-      `).run(`prf_${crypto.randomUUID().slice(0, 10)}`, order.id, driver.id, imageUrl, now);
-    })();
+      `, `prf_${crypto.randomUUID().slice(0, 10)}`, order.id, driver.id, imageUrl, now);
+    });
 
-    const hydrated = hydrateOrder(String(order.id))!;
+    const hydrated = (await hydrateOrder(String(order.id)))!;
 
-    notifyUser({
+    await notifyUser({
       userId: String(hydrated.shop_owner_id),
       role: 'shop_owner',
       title: `Delivery Proof Uploaded (${order.order_code})`,
@@ -2058,20 +1995,18 @@ export function createApiRouter() {
     });
 
     res.json({ order: hydrated });
-  });
+  }));
 
   // ---------------- NOTIFICATIONS ----------------
-  router.get('/notifications', authenticate, (req: AuthedRequest, res) => {
-    const notifications = db
-      .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30')
-      .all(req.user!.id);
+  router.get('/notifications', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
+    const notifications = await db.all('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30', req.user!.id);
     res.json({ notifications });
-  });
+  }));
 
-  router.patch('/notifications/read-all', authenticate, (req: AuthedRequest, res) => {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user!.id);
+  router.patch('/notifications/read-all', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
+    await db.run('UPDATE notifications SET is_read = 1 WHERE user_id = ?', req.user!.id);
     res.json({ ok: true });
-  });
+  }));
 
   return router;
 }

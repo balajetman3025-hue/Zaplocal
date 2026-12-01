@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
-import { apiRequest, setApiToken } from '../lib/api.ts';
+import { API_BASE_URL, apiRequest, getApiToken, setApiToken } from '../lib/api.ts';
 import type { AppNotification, CartItem, Driver, Product, Shop, User, UserRole } from '../types.ts';
 
 export interface ToastMessage {
@@ -49,7 +49,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [shop, setShop] = useState<Shop | null>(null);
   const [driver, setDriver] = useState<Driver | null>(null);
-  const [token, setToken] = useState<string | null>(null);
+  const [token, setToken] = useState<string | null>(() => getApiToken());
   const [activePortal, setActivePortal] = useState<UserRole>('customer');
   const [authLoading, setAuthLoading] = useState(true);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -156,6 +156,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setActivePortal(res.user.role);
         }
       } catch {
+        setApiToken(null);
         // Auto-sign into demo customer Rahul on first visit so coupons, addresses, and cart checkout work smoothly
         try {
           const demo = await apiRequest<{ token: string; user: User; shop: Shop | null; driver: Driver | null }>(
@@ -197,9 +198,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
     fetchNotifications();
 
-    const s = io({
-      auth: token ? { token } : undefined,
+    const activeToken = token || getApiToken();
+    const s = io(API_BASE_URL || undefined, {
+      auth: activeToken ? { token: activeToken } : undefined,
       withCredentials: true,
+      transports: ['websocket', 'polling'],
     });
 
     s.on('notification:new', (ntf: AppNotification) => {

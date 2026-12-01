@@ -13,20 +13,21 @@ export function getSocketServer(): SocketIOServer | null {
   return ioInstance;
 }
 
-export function notifyUser(params: {
+export async function notifyUser(params: {
   userId: string;
   role: UserRole;
   title: string;
   message: string;
   type: string;
   relatedOrderId?: string;
-}): void {
+}): Promise<void> {
   const id = `ntf_${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
-  db.prepare(`
+  await db.run(
+    `
     INSERT INTO notifications (id, user_id, role, title, message, type, related_order_id, is_read, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-  `).run(
+  `,
     id,
     params.userId,
     params.role,
@@ -52,7 +53,13 @@ export function notifyUser(params: {
   }
 }
 
-export function emitOrderUpdate(orderId: string, customerId: string, shopOwnerId: string, driverUserId?: string | null, payload?: Record<string, unknown>): void {
+export function emitOrderUpdate(
+  orderId: string,
+  customerId: string,
+  shopOwnerId: string,
+  driverUserId?: string | null,
+  payload?: Record<string, unknown>
+): void {
   if (!ioInstance) return;
   const eventData = { orderId, ...payload };
   ioInstance.to(`user:${customerId}`).emit('order:updated', eventData);

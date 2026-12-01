@@ -1,24 +1,70 @@
+const TOKEN_STORAGE_KEY = 'zaplocal_token';
+
+function resolveApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_API_URL || import.meta.env.VITE_BACKEND_URL || '').trim();
+  if (configured) {
+    return configured.replace(/\/+$/, '');
+  }
+  if (typeof window !== 'undefined' && window.location.hostname.endsWith('vercel.app')) {
+    return 'https://zaplocal.onrender.com';
+  }
+  return '';
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
+
+export function resolveAssetUrl(url?: string | null): string {
+  if (!url) return '';
+  if (url.startsWith('/uploads/') && API_BASE_URL) {
+    return `${API_BASE_URL}${url}`;
+  }
+  return url;
+}
+
 let authToken: string | null = null;
+
+function readStoredToken(): string | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function setApiToken(token: string | null) {
   authToken = token;
+  try {
+    if (typeof window !== 'undefined') {
+      if (token) {
+        window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage errors in private browsing
+  }
 }
 
 export function getApiToken(): string | null {
+  if (!authToken) {
+    authToken = readStoredToken();
+  }
   return authToken;
 }
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'ZapLocal');
-  if (authToken && !headers.has('Authorization')) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  const token = getApiToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(`/api${path}`, {
+  const res = await fetch(`${API_BASE_URL}/api${path}`, {
     ...options,
     headers,
     credentials: 'include',

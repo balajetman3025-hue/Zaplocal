@@ -1,20 +1,177 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import pg from 'pg';
 
-const dataDir = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+export interface RunResult {
+  changes: number;
 }
 
-const dbPath = path.join(dataDir, 'zaplocal.db');
-export const db = new Database(dbPath);
+export interface DbExecutor {
+  get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
+  run(sql: string, ...params: unknown[]): Promise<RunResult>;
+}
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export interface ZapDb extends DbExecutor {
+  readonly isPostgres: boolean;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
 
-export function initDatabase(): void {
-  db.exec(`
+function convertPlaceholders(sql: string): string {
+  let out = '';
+  let paramIndex = 1;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && !inDouble) {
+      if (inSingle && sql[i + 1] === "'") {
+        out += "''";
+        i++;
+        continue;
+      }
+      inSingle = !inSingle;
+      out += ch;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+    } else if (ch === '?' && !inSingle && !inDouble) {
+      out += `$${paramIndex++}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+const connectionString = (process.env.DATABASE_URL || process.env.SUPABASE_DB_URL || '').trim();
+const usePostgres = Boolean(connectionString);
+
+function createPostgresDb(connStr: string): ZapDb {
+  // Parse Postgres BIGINT (oid 20) and NUMERIC (oid 1700) as JS numbers for parity with SQLite
+  pg.types.setTypeParser(20, (val) => parseInt(val, 10));
+  pg.types.setTypeParser(1700, (val) => parseFloat(val));
+
+  const isLocalHost = connStr.includes('localhost') || connStr.includes('127.0.0.1');
+  const sslDisabled = connStr.includes('sslmode=disable');
+
+  const pool = new pg.Pool({
+    connectionString: connStr,
+    ssl: isLocalHost || sslDisabled ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000,
+  });
+
+  const makeExecutor = (queryable: pg.Pool | pg.PoolClient): DbExecutor => ({
+    async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+      const res = await queryable.query(convertPlaceholders(sql), params);
+      return res.rows[0] as T | undefined;
+    },
+    async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+      const res = await queryable.query(convertPlaceholders(sql), params);
+      return res.rows as T[];
+    },
+    async run(sql: string, ...params: unknown[]): Promise<RunResult> {
+      const res = await queryable.query(convertPlaceholders(sql), params);
+      return { changes: res.rowCount ?? 0 };
+    },
+  });
+
+  const rootExec = makeExecutor(pool);
+
+  return {
+    isPostgres: true,
+    ...rootExec,
+    async exec(sql: string): Promise<void> {
+      await pool.query(sql);
+    },
+    async transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const tx = makeExecutor(client);
+        const result = await fn(tx);
+        await client.query('COMMIT');
+        return result;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async close(): Promise<void> {
+      await pool.end();
+    },
+  };
+}
+
+function createSqliteDb(): ZapDb {
+  const dataDir = path.resolve(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const dbPath = path.join(dataDir, 'zaplocal.db');
+  const sqlite = new Database(dbPath);
+  sqlite.pragma('journal_mode = WAL');
+  sqlite.pragma('foreign_keys = ON');
+
+  let txQueue = Promise.resolve();
+
+  const executor: DbExecutor = {
+    async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+      return sqlite.prepare(sql).get(...params) as T | undefined;
+    },
+    async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+      return sqlite.prepare(sql).all(...params) as T[];
+    },
+    async run(sql: string, ...params: unknown[]): Promise<RunResult> {
+      const res = sqlite.prepare(sql).run(...params);
+      return { changes: res.changes };
+    },
+  };
+
+  return {
+    isPostgres: false,
+    ...executor,
+    async exec(sql: string): Promise<void> {
+      sqlite.exec(sql);
+    },
+    transaction<T>(fn: (tx: DbExecutor) => Promise<T>): Promise<T> {
+      const run = txQueue.then(async () => {
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          const result = await fn(executor);
+          sqlite.exec('COMMIT');
+          return result;
+        } catch (err) {
+          sqlite.exec('ROLLBACK');
+          throw err;
+        }
+      });
+      txQueue = run.then(
+        () => undefined,
+        () => undefined
+      );
+      return run;
+    },
+    async close(): Promise<void> {
+      sqlite.close();
+    },
+  };
+}
+
+export const db: ZapDb = usePostgres ? createPostgresDb(connectionString) : createSqliteDb();
+
+export async function initDatabase(): Promise<void> {
+  const floatType = db.isPostgres ? 'DOUBLE PRECISION' : 'REAL';
+
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -34,15 +191,15 @@ export function initDatabase(): void {
       phone TEXT NOT NULL,
       email TEXT NOT NULL,
       address TEXT NOT NULL,
-      lat REAL NOT NULL,
-      lng REAL NOT NULL,
-      delivery_radius_km REAL NOT NULL DEFAULT 8.0,
+      lat ${floatType} NOT NULL,
+      lng ${floatType} NOT NULL,
+      delivery_radius_km ${floatType} NOT NULL DEFAULT 8.0,
       image_url TEXT NOT NULL,
       opening_hours TEXT NOT NULL DEFAULT '07:00',
       closing_hours TEXT NOT NULL DEFAULT '23:00',
       is_open INTEGER NOT NULL DEFAULT 1,
       category TEXT NOT NULL,
-      rating REAL NOT NULL DEFAULT 4.7,
+      rating ${floatType} NOT NULL DEFAULT 4.7,
       eta_mins INTEGER NOT NULL DEFAULT 12,
       bank_account_name TEXT DEFAULT '',
       bank_account_number TEXT DEFAULT '',
@@ -64,8 +221,8 @@ export function initDatabase(): void {
       category_id TEXT NOT NULL,
       name TEXT NOT NULL,
       description TEXT NOT NULL,
-      selling_price REAL NOT NULL,
-      original_price REAL NOT NULL,
+      selling_price ${floatType} NOT NULL,
+      original_price ${floatType} NOT NULL,
       stock_qty INTEGER NOT NULL DEFAULT 0,
       is_available INTEGER NOT NULL DEFAULT 1,
       variants_json TEXT NOT NULL DEFAULT '[]',
@@ -82,9 +239,9 @@ export function initDatabase(): void {
       code TEXT NOT NULL,
       type TEXT NOT NULL CHECK(type IN ('general', 'personalized')),
       target_customer_id TEXT,
-      discount_percent REAL NOT NULL,
-      max_discount REAL NOT NULL,
-      min_order_value REAL NOT NULL,
+      discount_percent ${floatType} NOT NULL,
+      max_discount ${floatType} NOT NULL,
+      min_order_value ${floatType} NOT NULL,
       expiry_date TEXT NOT NULL,
       usage_limit INTEGER NOT NULL DEFAULT 100,
       used_count INTEGER NOT NULL DEFAULT 0,
@@ -101,8 +258,8 @@ export function initDatabase(): void {
       label TEXT NOT NULL,
       address_line TEXT NOT NULL,
       landmark TEXT DEFAULT '',
-      lat REAL NOT NULL,
-      lng REAL NOT NULL,
+      lat ${floatType} NOT NULL,
+      lng ${floatType} NOT NULL,
       is_default INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       FOREIGN KEY (customer_id) REFERENCES users(id) ON DELETE CASCADE
@@ -120,10 +277,10 @@ export function initDatabase(): void {
       vehicle_number TEXT NOT NULL,
       verification_status TEXT NOT NULL DEFAULT 'verified' CHECK(verification_status IN ('pending', 'verified', 'rejected')),
       is_online INTEGER NOT NULL DEFAULT 1,
-      today_earnings REAL NOT NULL DEFAULT 0,
+      today_earnings ${floatType} NOT NULL DEFAULT 0,
       total_deliveries INTEGER NOT NULL DEFAULT 0,
-      current_lat REAL NOT NULL DEFAULT 12.9716,
-      current_lng REAL NOT NULL DEFAULT 77.5946,
+      current_lat ${floatType} NOT NULL DEFAULT 12.9716,
+      current_lng ${floatType} NOT NULL DEFAULT 77.5946,
       created_at TEXT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
@@ -134,20 +291,20 @@ export function initDatabase(): void {
       customer_id TEXT NOT NULL,
       shop_id TEXT NOT NULL,
       driver_id TEXT,
-      subtotal REAL NOT NULL,
-      delivery_fee REAL NOT NULL,
-      tax_amount REAL NOT NULL,
-      discount_amount REAL NOT NULL DEFAULT 0,
+      subtotal ${floatType} NOT NULL,
+      delivery_fee ${floatType} NOT NULL,
+      tax_amount ${floatType} NOT NULL,
+      discount_amount ${floatType} NOT NULL DEFAULT 0,
       coupon_id TEXT,
       coupon_code TEXT DEFAULT '',
-      final_amount REAL NOT NULL,
+      final_amount ${floatType} NOT NULL,
       payment_method TEXT NOT NULL CHECK(payment_method IN ('cod', 'upi', 'razorpay')),
       payment_status TEXT NOT NULL CHECK(payment_status IN ('pending', 'paid', 'failed')),
       razorpay_payment_id TEXT DEFAULT '',
       order_status TEXT NOT NULL,
       delivery_address TEXT NOT NULL,
-      delivery_lat REAL NOT NULL,
-      delivery_lng REAL NOT NULL,
+      delivery_lat ${floatType} NOT NULL,
+      delivery_lng ${floatType} NOT NULL,
       customer_phone TEXT NOT NULL,
       delivery_proof_url TEXT DEFAULT '',
       proof_verified INTEGER NOT NULL DEFAULT 0,
@@ -167,9 +324,9 @@ export function initDatabase(): void {
       product_name TEXT NOT NULL,
       variant TEXT DEFAULT '',
       quantity INTEGER NOT NULL,
-      unit_price REAL NOT NULL,
-      original_price REAL NOT NULL,
-      total_price REAL NOT NULL,
+      unit_price ${floatType} NOT NULL,
+      original_price ${floatType} NOT NULL,
+      total_price ${floatType} NOT NULL,
       FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE CASCADE,
       FOREIGN KEY (product_id) REFERENCES products(id)
     );
@@ -189,8 +346,8 @@ export function initDatabase(): void {
       id TEXT PRIMARY KEY,
       driver_id TEXT NOT NULL,
       order_id TEXT,
-      lat REAL NOT NULL,
-      lng REAL NOT NULL,
+      lat ${floatType} NOT NULL,
+      lng ${floatType} NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (driver_id) REFERENCES drivers(id) ON DELETE CASCADE
     );
@@ -211,7 +368,7 @@ export function initDatabase(): void {
       id TEXT PRIMARY KEY,
       order_id TEXT NOT NULL,
       customer_id TEXT NOT NULL,
-      amount REAL NOT NULL,
+      amount ${floatType} NOT NULL,
       method TEXT NOT NULL,
       status TEXT NOT NULL,
       transaction_ref TEXT NOT NULL,
@@ -255,13 +412,50 @@ export function initDatabase(): void {
       FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
     );
 
+    CREATE INDEX IF NOT EXISTS idx_shops_owner ON shops(owner_id);
     CREATE INDEX IF NOT EXISTS idx_products_shop ON products(shop_id);
+    CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+    CREATE INDEX IF NOT EXISTS idx_coupons_target ON coupons(target_customer_id);
+    CREATE INDEX IF NOT EXISTS idx_customer_addresses_customer ON customer_addresses(customer_id);
     CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
     CREATE INDEX IF NOT EXISTS idx_orders_shop ON orders(shop_id);
     CREATE INDEX IF NOT EXISTS idx_orders_driver ON orders(driver_id);
-    CREATE INDEX IF NOT EXISTS idx_coupons_target ON coupons(target_customer_id);
+    CREATE INDEX IF NOT EXISTS idx_orders_coupon ON orders(coupon_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+    CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_coupon ON coupon_redemptions(coupon_id);
+    CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_customer ON coupon_redemptions(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_coupon_redemptions_order ON coupon_redemptions(order_id);
+    CREATE INDEX IF NOT EXISTS idx_driver_locations_driver ON driver_locations(driver_id);
+    CREATE INDEX IF NOT EXISTS idx_delivery_proofs_driver ON delivery_proofs(driver_id);
+    CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+    CREATE INDEX IF NOT EXISTS idx_payments_customer ON payments(customer_id);
     CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
+    CREATE INDEX IF NOT EXISTS idx_reviews_shop ON reviews(shop_id);
+    CREATE INDEX IF NOT EXISTS idx_reviews_customer ON reviews(customer_id);
+    CREATE INDEX IF NOT EXISTS idx_wishlists_product ON wishlists(product_id);
   `);
+
+  if (db.isPostgres) {
+    await db.exec(`
+      ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.shops ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.products ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.coupons ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.customer_addresses ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.drivers ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.order_items ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.coupon_redemptions ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.driver_locations ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.delivery_proofs ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.reviews ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE public.wishlists ENABLE ROW LEVEL SECURITY;
+    `);
+  }
 }
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {

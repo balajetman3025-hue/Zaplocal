@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import cors from 'cors';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -11,14 +12,61 @@ import { setSocketServer } from './src/server/realtime.ts';
 import { createApiRouter } from './src/server/routes.ts';
 import { seedDatabase } from './src/server/seed.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+
+function buildAllowedOrigins(): string[] {
+  const defaults = [
+    'https://zaplocal.vercel.app',
+    'http://localhost:5173',
+    'http://localhost:3000',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000',
+  ];
+  const envOrigins = [process.env.FRONTEND_URL, process.env.CORS_ORIGIN, process.env.APP_URL]
+    .filter(Boolean)
+    .flatMap((v) => String(v).split(','))
+    .map((v) => v.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  return Array.from(new Set([...defaults, ...envOrigins]));
+}
+
+function isOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
+  if (!origin) return true;
+  const normalized = origin.replace(/\/+$/, '');
+  if (allowedOrigins.includes(normalized)) return true;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.vercel.app')) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 async function startServer() {
-  initDatabase();
-  seedDatabase();
+  await initDatabase();
+  await seedDatabase();
+
+  const allowedOrigins = buildAllowedOrigins();
+  const corsOptions: cors.CorsOptions = {
+    origin: (origin, callback) => {
+      if (isOriginAllowed(origin, allowedOrigins)) {
+        callback(null, true);
+      } else {
+        callback(new Error(`Origin ${origin} not allowed by CORS`));
+      }
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  };
 
   const app = express();
   app.set('trust proxy', 1);
+  app.use(cors(corsOptions));
   app.use(express.json({ limit: '2mb' }));
 
   const uploadsDir = path.resolve(process.cwd(), 'uploads');
@@ -39,7 +87,7 @@ async function startServer() {
 
   app.use('/api', createApiRouter());
 
-  // Error handler for multer & JSON parsing
+  // Error handler for multer, CORS & JSON parsing
   app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(400).json({ error: err.message || 'Bad request.' });
   });
@@ -47,7 +95,13 @@ async function startServer() {
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: true,
+      origin: (origin, callback) => {
+        if (isOriginAllowed(origin, allowedOrigins)) {
+          callback(null, true);
+        } else {
+          callback(new Error('CORS origin not allowed'));
+        }
+      },
       credentials: true,
     },
   });
@@ -80,21 +134,26 @@ async function startServer() {
     const userId = socket.data.userId as string;
     socket.join(`user:${userId}`);
 
-    socket.on('order:join', (orderId: string) => {
-      if (typeof orderId !== 'string') return;
-      const order = db
-        .prepare(`
+    socket.on('order:join', async (orderId: string) => {
+      try {
+        if (typeof orderId !== 'string') return;
+        const order = await db.get<{ customer_id: string; owner_id: string; driver_user_id: string | null }>(
+          `
           SELECT o.customer_id, s.owner_id, d.user_id as driver_user_id
           FROM orders o
           JOIN shops s ON o.shop_id = s.id
           LEFT JOIN drivers d ON o.driver_id = d.id
           WHERE o.id = ?
-        `)
-        .get(orderId) as { customer_id: string; owner_id: string; driver_user_id: string | null } | undefined;
+        `,
+          orderId
+        );
 
-      if (!order) return;
-      if (order.customer_id === userId || order.owner_id === userId || order.driver_user_id === userId) {
-        socket.join(`order:${orderId}`);
+        if (!order) return;
+        if (order.customer_id === userId || order.owner_id === userId || order.driver_user_id === userId) {
+          socket.join(`order:${orderId}`);
+        }
+      } catch {
+        // Ignore socket room join errors
       }
     });
   });
@@ -109,14 +168,28 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const indexHtml = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtml)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtml);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({
+          service: 'ZapLocal API',
+          status: 'running',
+          database: db.isPostgres ? 'supabase_postgres' : 'sqlite',
+          health: '/api/health',
+        });
+      });
+    }
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`ZapLocal server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `ZapLocal server running on http://0.0.0.0:${PORT} (DB: ${db.isPostgres ? 'Supabase PostgreSQL' : 'SQLite'})`
+    );
   });
 }
 
