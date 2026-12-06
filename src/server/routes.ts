@@ -318,6 +318,144 @@ export function createApiRouter() {
     res.json({ ok: true });
   }));
 
+  // Exchange verified Supabase Auth token (Google OAuth or Email OTP/Magic Link) for a ZapLocal session
+  router.post('/auth/supabase', authLimiter, asyncHandler(async (req, res) => {
+    const accessToken = typeof req.body.access_token === 'string' ? req.body.access_token.trim() : '';
+    const requestedRole: UserRole = req.body.role === 'shop_owner' ? 'shop_owner' : 'customer';
+
+    if (!accessToken) {
+      res.status(400).json({ error: 'Supabase access token is required.' });
+      return;
+    }
+
+    const supabaseUrl = (
+      process.env.SUPABASE_URL ||
+      process.env.VITE_SUPABASE_URL ||
+      'https://ggryvhtcgdfwiwztdkpa.supabase.co'
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const supabaseKey = (
+      process.env.SUPABASE_PUBLISHABLE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY ||
+      'sb_publishable_WMCLvsijT2aakkv3TP9vsQ_xUWYAPxV'
+    ).trim();
+
+    let supaUser: {
+      id?: string;
+      email?: string;
+      phone?: string;
+      user_metadata?: Record<string, unknown>;
+    } | null = null;
+
+    try {
+      const verifyRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          apikey: supabaseKey,
+        },
+      });
+      if (!verifyRes.ok) {
+        res.status(401).json({ error: 'Invalid or expired Supabase session. Please sign in again.' });
+        return;
+      }
+      supaUser = (await verifyRes.json()) as {
+        id?: string;
+        email?: string;
+        phone?: string;
+        user_metadata?: Record<string, unknown>;
+      };
+    } catch {
+      res.status(502).json({ error: 'Unable to verify authentication with Supabase.' });
+      return;
+    }
+
+    const email = sanitizeText(supaUser?.email, 120).toLowerCase();
+    if (!email) {
+      res.status(400).json({ error: 'Authenticated account does not have an email address.' });
+      return;
+    }
+
+    const meta = supaUser?.user_metadata || {};
+    const metaName = sanitizeText(
+      (meta.full_name as string) || (meta.name as string) || email.split('@')[0],
+      80
+    );
+    const metaAvatar = sanitizeText((meta.avatar_url as string) || (meta.picture as string) || '', 300);
+
+    let user = (await db.get(
+      'SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE lower(email) = ?',
+      email
+    )) as AuthUser | undefined;
+
+    if (user) {
+      if (user.role !== requestedRole) {
+        res.status(403).json({
+          error:
+            user.role === 'shop_owner'
+              ? 'This email belongs to a Shop Owner account. Please sign in at zaplocalowner.vercel.app.'
+              : `This email belongs to a ${user.role.replace('_', ' ')} account.`,
+        });
+        return;
+      }
+      if (metaAvatar && !user.avatar_url) {
+        await db.run('UPDATE users SET avatar_url = ? WHERE id = ?', metaAvatar, user.id);
+        user = { ...user, avatar_url: metaAvatar };
+      }
+    } else {
+      const id = `usr_${crypto.randomUUID().slice(0, 12)}`;
+      const now = new Date().toISOString();
+      const rawPhone = sanitizeText(supaUser?.phone, 24);
+      const phoneTaken = rawPhone ? await db.get('SELECT id FROM users WHERE phone = ?', rawPhone) : undefined;
+      const uniquePhone = rawPhone && !phoneTaken ? rawPhone : `pending_${crypto.randomUUID().slice(0, 10)}`;
+      const passwordHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
+
+      await db.run(
+        `
+        INSERT INTO users (id, name, email, phone, password_hash, role, avatar_url, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+        id,
+        metaName || 'ZapLocal User',
+        email,
+        uniquePhone,
+        passwordHash,
+        requestedRole,
+        metaAvatar,
+        now
+      );
+
+      if (requestedRole === 'customer') {
+        await db.run(
+          `
+          INSERT INTO customer_addresses (id, customer_id, label, address_line, landmark, lat, lng, is_default, created_at)
+          VALUES (?, ?, 'Home', '100ft Road, Indiranagar, Bengaluru', 'Near Main Junction', 12.9765, 77.6395, 1, ?)
+        `,
+          `addr_${crypto.randomUUID().slice(0, 10)}`,
+          id,
+          now
+        );
+      }
+
+      user = {
+        id,
+        name: metaName || 'ZapLocal User',
+        email,
+        phone: uniquePhone,
+        role: requestedRole,
+        avatar_url: metaAvatar,
+        created_at: now,
+      };
+    }
+
+    const token = signToken(user);
+    setSessionCookie(res, token);
+    const shop = user.role === 'shop_owner' ? await db.get('SELECT * FROM shops WHERE owner_id = ?', user.id) : null;
+    const driver = user.role === 'driver' ? await db.get('SELECT * FROM drivers WHERE user_id = ?', user.id) : null;
+    res.json({ token, user, shop, driver });
+  }));
+
   router.patch('/auth/profile', authenticate, asyncHandler(async (req: AuthedRequest, res) => {
     const name = sanitizeText(req.body.name, 80);
     const phone = sanitizeText(req.body.phone, 24);

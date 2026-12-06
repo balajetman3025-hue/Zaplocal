@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { API_BASE_URL, apiRequest, getApiToken, setApiToken } from '../lib/api.ts';
+import { exchangeSupabaseToken, signOutSupabase, supabaseAuth } from '../lib/supabaseAuth.ts';
 import type { AppNotification, CartItem, Driver, Product, Shop, User, UserRole } from '../types.ts';
 
 export interface ToastMessage {
@@ -134,6 +135,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    await signOutSupabase();
     setApiToken(null);
     setToken(null);
     setUser(null);
@@ -143,10 +145,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setActivePortal('customer');
   }, []);
 
-  // Hydrate session on initial load (falls back cleanly to demo Customer Rahul if unauthenticated so storefront works immediately)
+  // Hydrate session on initial load (prioritize Supabase OAuth/Email session, then existing JWT, then demo Customer Rahul)
   useEffect(() => {
     let mounted = true;
     (async () => {
+      try {
+        const { data: supaSessionData } = await supabaseAuth.auth.getSession();
+        const supaAccess = supaSessionData.session?.access_token;
+        if (supaAccess) {
+          const exchanged = await exchangeSupabaseToken(supaAccess, 'customer');
+          if (mounted) {
+            setApiToken(exchanged.token);
+            setToken(exchanged.token);
+            setUser(exchanged.user);
+            setShop(exchanged.shop);
+            setDriver(exchanged.driver);
+            setActivePortal('customer');
+          }
+          return;
+        }
+      } catch {
+        // Fall through to stored JWT / demo login
+      }
+
       try {
         const res = await apiRequest<{ user: User; shop: Shop | null; driver: Driver | null }>('/auth/me');
         if (res.user.role !== 'customer') {
@@ -184,10 +205,32 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (mounted) setAuthLoading(false);
       }
     })();
+
+    const { data: authSub } = supabaseAuth.auth.onAuthStateChange(async (event, session) => {
+      if (!mounted || event !== 'SIGNED_IN' || !session?.access_token) return;
+      try {
+        const exchanged = await exchangeSupabaseToken(session.access_token, 'customer');
+        if (mounted) {
+          setApiToken(exchanged.token);
+          setToken(exchanged.token);
+          setUser(exchanged.user);
+          setShop(exchanged.shop);
+          setDriver(exchanged.driver);
+          setActivePortal('customer');
+          setAuthModalOpen(false);
+        }
+      } catch (err) {
+        if (mounted) {
+          pushToast('Sign-in failed', err instanceof Error ? err.message : 'Unable to complete sign-in.', 'error');
+        }
+      }
+    });
+
     return () => {
       mounted = false;
+      authSub.subscription.unsubscribe();
     };
-  }, []);
+  }, [pushToast]);
 
   // Connect Socket.IO whenever user authenticates
   useEffect(() => {
