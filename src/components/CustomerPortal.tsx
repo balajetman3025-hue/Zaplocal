@@ -156,7 +156,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
   }, [customerLocation.lat, customerLocation.lng, searchQuery, activeCategory, pushToast]);
 
   const loadCustomerData = useCallback(async () => {
-    if (!user || user.role !== 'customer') return;
+    if (!user || (user.role !== 'customer' && user.role !== 'shop_owner')) return;
     try {
       const [cpnRes, ordRes, addrRes, wishRes, payRes] = await Promise.all([
         apiRequest<{ coupons: Coupon[] }>('/coupons/my'),
@@ -225,7 +225,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
   };
 
   const handleToggleWishlist = async (productId: string) => {
-    if (!user || user.role !== 'customer') {
+    if (!user || (user.role !== 'customer' && user.role !== 'shop_owner')) {
       onOpenPortalModal();
       return;
     }
@@ -266,7 +266,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
   const handleApplyCoupon = async (codeOverride?: string) => {
     const code = (codeOverride || couponInput).trim().toUpperCase();
     if (!code || !cartShopId) return;
-    if (!user || user.role !== 'customer') {
+    if (!user || (user.role !== 'customer' && user.role !== 'shop_owner')) {
       onOpenPortalModal();
       return;
     }
@@ -297,7 +297,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
   const finalPayable = Math.max(0, Math.round((cartSubtotal - discountAmount + deliveryFee + taxAmount) * 100) / 100);
 
   const handleCheckout = async () => {
-    if (!user || user.role !== 'customer') {
+    if (!user || (user.role !== 'customer' && user.role !== 'shop_owner')) {
       onOpenPortalModal();
       return;
     }

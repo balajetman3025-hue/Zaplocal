@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { KeyRound, Mail, Phone, ShieldCheck, User as UserIcon, X } from 'lucide-react';
+import { KeyRound, Mail, Phone, ShieldCheck, X } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 import { apiRequest } from '../lib/api.ts';
 import { exchangeSupabaseToken, requestEmailOtp, signInWithGoogle, verifyEmailOtp } from '../lib/supabaseAuth.ts';
@@ -29,7 +29,7 @@ function GoogleIcon() {
 }
 
 export function AuthModal() {
-  const { authModalOpen, setAuthModalOpen, loginWithPayload, switchDemoPersona, pushToast } = useApp();
+  const { authModalOpen, setAuthModalOpen, loginWithPayload, pushToast } = useApp();
   const [mode, setMode] = useState<'login' | 'email_otp' | 'register' | 'otp'>('login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -101,8 +101,8 @@ export function AuthModal() {
             body: JSON.stringify({ identifier: email, password }),
           }
         );
-        if (res.user.role !== 'customer') {
-          setError('Please sign in with a customer account. Shop owners can manage stores at zaplocalowner.vercel.app.');
+        if (res.user.role === 'driver') {
+          setError('Please sign in with a customer account.');
           return;
         }
         loginWithPayload(res);
@@ -154,7 +154,7 @@ export function AuthModal() {
           body: JSON.stringify({ phone, otp, name }),
         }
       );
-      if (res.user.role !== 'customer') {
+      if (res.user.role === 'driver') {
         setError('Please sign in with a customer mobile number.');
         return;
       }
@@ -167,19 +167,14 @@ export function AuthModal() {
     }
   };
 
-  const demoCustomers = [
-    { key: 'customer_rahul', label: 'Rahul Sharma', sub: 'Customer (Has RAHUL50 coupon)' },
-    { key: 'customer_priya', label: 'Priya Nair', sub: 'Customer' },
-  ];
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/60 backdrop-blur-sm p-4">
-      <div className="bg-white rounded-2xl border border-violet-200 w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
+      <div className="bg-white rounded-2xl border border-violet-200 w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl">
         <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200">
           <div>
             <h2 className="text-lg font-bold text-zinc-900">Sign In to ZapLocal</h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Continue with Google, verify by Email, or use your ZapLocal account.
+              Continue with Google, verify by Email, or create your ZapLocal account.
             </p>
           </div>
           <button
@@ -465,31 +460,6 @@ export function AuthModal() {
                 </div>
               </form>
             )}
-          </div>
-
-          {/* Quick Customer Switcher */}
-          <div className="border-t border-zinc-200 pt-4">
-            <div className="text-xs font-semibold text-violet-900 mb-2.5">
-              Quick Demo Customer Accounts
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {demoCustomers.map((p) => (
-                <button
-                  key={p.key}
-                  type="button"
-                  onClick={() => switchDemoPersona(p.key)}
-                  className="flex items-center gap-3 p-3 rounded-xl border border-violet-200/80 hover:border-violet-500 hover:bg-violet-50/60 text-left transition-colors"
-                >
-                  <div className="w-9 h-9 rounded-lg bg-violet-100 text-violet-800 flex items-center justify-center shrink-0">
-                    <UserIcon className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-zinc-900 truncate">{p.label}</div>
-                    <div className="text-xs text-zinc-500 truncate">{p.sub}</div>
-                  </div>
-                </button>
-              ))}
-            </div>
           </div>
         </div>
       </div>

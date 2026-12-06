@@ -21,16 +21,38 @@ export const supabaseAuth = createClient(SUPABASE_URL, SUPABASE_KEY, {
 });
 
 export async function signInWithGoogle(redirectTo?: string): Promise<void> {
+  // Check if Google OAuth is enabled before redirecting so users never land on a raw Supabase JSON error page
+  try {
+    const settingsRes = await fetch(`${SUPABASE_URL}/auth/v1/settings`, {
+      headers: { apikey: SUPABASE_KEY },
+    });
+    if (settingsRes.ok) {
+      const settings = (await settingsRes.json()) as { external?: { google?: boolean } };
+      if (settings.external && settings.external.google === false) {
+        throw new Error(
+          'Google Sign-In is not enabled yet in Supabase. Enable Google under Supabase Dashboard → Authentication → Providers → Google, or use Email Code / Password below.'
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('Google Sign-In is not enabled')) {
+      throw err;
+    }
+  }
+
   const { error } = await supabaseAuth.auth.signInWithOAuth({
     provider: 'google',
     options: {
       redirectTo: redirectTo || (typeof window !== 'undefined' ? window.location.origin : undefined),
+      queryParams: {
+        prompt: 'select_account',
+      },
     },
   });
   if (error) {
     if (error.message.toLowerCase().includes('provider') || error.message.toLowerCase().includes('not enabled')) {
       throw new Error(
-        'Google Sign-In is not enabled yet in Supabase. Enable Google under Supabase Dashboard -> Authentication -> Providers -> Google.'
+        'Google Sign-In is not enabled yet in Supabase. Enable Google under Supabase Dashboard → Authentication → Providers → Google.'
       );
     }
     throw error;

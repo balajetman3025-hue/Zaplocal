@@ -145,32 +145,58 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setActivePortal('customer');
   }, []);
 
-  // Hydrate session on initial load (prioritize Supabase OAuth/Email session, then existing JWT, then demo Customer Rahul)
+  // Hydrate session on initial load (Supabase OAuth/Email session or existing JWT; otherwise browse as guest)
   useEffect(() => {
     let mounted = true;
+    let inFlightToken: string | null = null;
+
+    const completeSupabaseLogin = async (accessToken: string, closeModal = false) => {
+      if (inFlightToken === accessToken) return;
+      inFlightToken = accessToken;
+      const exchanged = await exchangeSupabaseToken(accessToken, 'customer');
+      if (mounted) {
+        setApiToken(exchanged.token);
+        setToken(exchanged.token);
+        setUser(exchanged.user);
+        setShop(exchanged.shop);
+        setDriver(exchanged.driver);
+        setActivePortal('customer');
+        if (closeModal) setAuthModalOpen(false);
+      }
+    };
+
     (async () => {
       try {
+        if (typeof window !== 'undefined') {
+          const searchParams = new URLSearchParams(window.location.search);
+          const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+          const oauthErr =
+            searchParams.get('error_description') ||
+            hashParams.get('error_description') ||
+            searchParams.get('error') ||
+            hashParams.get('error');
+          if (oauthErr) {
+            pushToast('Google Sign-In failed', oauthErr, 'error');
+            setAuthModalOpen(true);
+            window.history.replaceState({}, '', window.location.pathname);
+          }
+        }
+
         const { data: supaSessionData } = await supabaseAuth.auth.getSession();
         const supaAccess = supaSessionData.session?.access_token;
         if (supaAccess) {
-          const exchanged = await exchangeSupabaseToken(supaAccess, 'customer');
-          if (mounted) {
-            setApiToken(exchanged.token);
-            setToken(exchanged.token);
-            setUser(exchanged.user);
-            setShop(exchanged.shop);
-            setDriver(exchanged.driver);
-            setActivePortal('customer');
-          }
+          await completeSupabaseLogin(supaAccess, true);
           return;
         }
-      } catch {
-        // Fall through to stored JWT / demo login
+      } catch (err) {
+        if (mounted) {
+          pushToast('Sign-in failed', err instanceof Error ? err.message : 'Unable to complete sign-in.', 'error');
+        }
       }
 
       try {
         const res = await apiRequest<{ user: User; shop: Shop | null; driver: Driver | null }>('/auth/me');
-        if (res.user.role !== 'customer') {
+        if (res.user.role !== 'customer' && res.user.role !== 'shop_owner') {
           throw new Error('Customer portal requires a customer session');
         }
         if (mounted) {
@@ -181,26 +207,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         }
       } catch {
         setApiToken(null);
-        // Auto-sign into demo customer Rahul on first visit so coupons, addresses, and cart checkout work smoothly
-        try {
-          const demo = await apiRequest<{ token: string; user: User; shop: Shop | null; driver: Driver | null }>(
-            '/auth/demo-login',
-            {
-              method: 'POST',
-              body: JSON.stringify({ persona: 'customer_rahul' }),
-            }
-          );
-          if (mounted) {
-            setApiToken(demo.token);
-            setToken(demo.token);
-            setUser(demo.user);
-            setShop(demo.shop);
-            setDriver(demo.driver);
-            setActivePortal('customer');
-          }
-        } catch {
-          // Remain guest
-        }
       } finally {
         if (mounted) setAuthLoading(false);
       }
@@ -209,16 +215,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const { data: authSub } = supabaseAuth.auth.onAuthStateChange(async (event, session) => {
       if (!mounted || event !== 'SIGNED_IN' || !session?.access_token) return;
       try {
-        const exchanged = await exchangeSupabaseToken(session.access_token, 'customer');
-        if (mounted) {
-          setApiToken(exchanged.token);
-          setToken(exchanged.token);
-          setUser(exchanged.user);
-          setShop(exchanged.shop);
-          setDriver(exchanged.driver);
-          setActivePortal('customer');
-          setAuthModalOpen(false);
-        }
+        await completeSupabaseLogin(session.access_token, true);
       } catch (err) {
         if (mounted) {
           pushToast('Sign-in failed', err instanceof Error ? err.message : 'Unable to complete sign-in.', 'error');

@@ -390,13 +390,11 @@ export function createApiRouter() {
     )) as AuthUser | undefined;
 
     if (user) {
-      if (user.role !== requestedRole) {
-        res.status(403).json({
-          error:
-            user.role === 'shop_owner'
-              ? 'This email belongs to a Shop Owner account. Please sign in at zaplocalowner.vercel.app.'
-              : `This email belongs to a ${user.role.replace('_', ' ')} account.`,
-        });
+      if (requestedRole === 'shop_owner' && user.role === 'customer') {
+        await db.run('UPDATE users SET role = ? WHERE id = ?', 'shop_owner', user.id);
+        user = { ...user, role: 'shop_owner' };
+      } else if (user.role === 'driver') {
+        res.status(403).json({ error: 'This email belongs to a driver account.' });
         return;
       }
       if (metaAvatar && !user.avatar_url) {
@@ -411,22 +409,22 @@ export function createApiRouter() {
       const uniquePhone = rawPhone && !phoneTaken ? rawPhone : `pending_${crypto.randomUUID().slice(0, 10)}`;
       const passwordHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
 
-      await db.run(
-        `
-        INSERT INTO users (id, name, email, phone, password_hash, role, avatar_url, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `,
-        id,
-        metaName || 'ZapLocal User',
-        email,
-        uniquePhone,
-        passwordHash,
-        requestedRole,
-        metaAvatar,
-        now
-      );
+      try {
+        await db.run(
+          `
+          INSERT INTO users (id, name, email, phone, password_hash, role, avatar_url, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+          id,
+          metaName || 'ZapLocal User',
+          email,
+          uniquePhone,
+          passwordHash,
+          requestedRole,
+          metaAvatar,
+          now
+        );
 
-      if (requestedRole === 'customer') {
         await db.run(
           `
           INSERT INTO customer_addresses (id, customer_id, label, address_line, landmark, lat, lng, is_default, created_at)
@@ -436,17 +434,31 @@ export function createApiRouter() {
           id,
           now
         );
-      }
 
-      user = {
-        id,
-        name: metaName || 'ZapLocal User',
-        email,
-        phone: uniquePhone,
-        role: requestedRole,
-        avatar_url: metaAvatar,
-        created_at: now,
-      };
+        user = {
+          id,
+          name: metaName || 'ZapLocal User',
+          email,
+          phone: uniquePhone,
+          role: requestedRole,
+          avatar_url: metaAvatar,
+          created_at: now,
+        };
+      } catch {
+        // Handle concurrent OAuth callback exchange cleanly by re-fetching existing user
+        const raced = (await db.get(
+          'SELECT id, name, email, phone, role, avatar_url, created_at FROM users WHERE lower(email) = ?',
+          email
+        )) as AuthUser | undefined;
+        if (!raced) {
+          throw new Error('Failed to create user account.');
+        }
+        user = raced;
+        if (requestedRole === 'shop_owner' && user.role === 'customer') {
+          await db.run('UPDATE users SET role = ? WHERE id = ?', 'shop_owner', user.id);
+          user = { ...user, role: 'shop_owner' };
+        }
+      }
     }
 
     const token = signToken(user);
@@ -611,12 +623,12 @@ export function createApiRouter() {
   }));
 
   // ---------------- CUSTOMER ADDRESSES & WISHLIST ----------------
-  router.get('/addresses', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.get('/addresses', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const addresses = await db.all('SELECT * FROM customer_addresses WHERE customer_id = ? ORDER BY is_default DESC, created_at DESC', req.user!.id);
     res.json({ addresses });
   }));
 
-  router.post('/addresses', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/addresses', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const label = sanitizeText(req.body.label, 40) || 'Home';
     const address_line = sanitizeText(req.body.address_line, 240);
     const landmark = sanitizeText(req.body.landmark, 120);
@@ -643,7 +655,7 @@ export function createApiRouter() {
     res.status(201).json({ address });
   }));
 
-  router.patch('/addresses/:id/default', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.patch('/addresses/:id/default', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const addr = await db.get('SELECT * FROM customer_addresses WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id);
     if (!addr) {
       res.status(404).json({ error: 'Address not found.' });
@@ -654,12 +666,12 @@ export function createApiRouter() {
     res.json({ ok: true });
   }));
 
-  router.delete('/addresses/:id', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.delete('/addresses/:id', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     await db.run('DELETE FROM customer_addresses WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id);
     res.json({ ok: true });
   }));
 
-  router.get('/wishlist', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.get('/wishlist', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const items = await db.all(`
       SELECT w.id as wishlist_id, p.*, s.name as shop_name, c.name as category_name
       FROM wishlists w
@@ -672,7 +684,7 @@ export function createApiRouter() {
     res.json({ wishlist: items });
   }));
 
-  router.post('/wishlist/toggle', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/wishlist/toggle', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const productId = sanitizeText(req.body.product_id, 60);
     if (!productId) {
       res.status(400).json({ error: 'Product ID required.' });
@@ -692,7 +704,7 @@ export function createApiRouter() {
   }));
 
   // ---------------- COUPONS (CUSTOMER) ----------------
-  router.get('/coupons/my', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.get('/coupons/my', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const today = new Date().toISOString().slice(0, 10);
     const coupons = await db.all(`
       SELECT c.*, s.name as shop_name,
@@ -707,7 +719,7 @@ export function createApiRouter() {
     res.json({ coupons });
   }));
 
-  router.post('/coupons/validate', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/coupons/validate', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const code = sanitizeText(req.body.code, 40).toUpperCase();
     const shopId = sanitizeText(req.body.shop_id, 60);
     const subtotal = Number(req.body.subtotal) || 0;
@@ -760,7 +772,7 @@ export function createApiRouter() {
   }));
 
   // ---------------- PAYMENTS & ORDERS (CUSTOMER) ----------------
-  router.get('/payments/history', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.get('/payments/history', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const payments = await db.all(`
       SELECT p.*, o.order_code, s.name as shop_name
       FROM payments p
@@ -772,7 +784,7 @@ export function createApiRouter() {
     res.json({ payments });
   }));
 
-  router.post('/payments/razorpay-order', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/payments/razorpay-order', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const amount = Number(req.body.amount);
     if (!amount || amount <= 0) {
       res.status(400).json({ error: 'Valid payment amount required.' });
@@ -814,7 +826,7 @@ export function createApiRouter() {
     });
   }));
 
-  router.post('/orders', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/orders', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const shopId = sanitizeText(req.body.shop_id, 60);
     const itemsInput = Array.isArray(req.body.items) ? req.body.items : [];
     const couponCode = sanitizeText(req.body.coupon_code, 40).toUpperCase();
@@ -1031,7 +1043,7 @@ export function createApiRouter() {
     }
   }));
 
-  router.get('/orders/my', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.get('/orders/my', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const rows = await db.all('SELECT id FROM orders WHERE customer_id = ? ORDER BY created_at DESC', req.user!.id) as Array<{ id: string }>;
     const orders = (await Promise.all(rows.map((r) => hydrateOrder(r.id)))).filter(Boolean);
     res.json({ orders });
@@ -1057,7 +1069,7 @@ export function createApiRouter() {
     res.json({ order });
   }));
 
-  router.post('/orders/:id/review', authenticate, requireRole('customer'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/orders/:id/review', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const order = await db.get('SELECT * FROM orders WHERE id = ? AND customer_id = ?', req.params.id, req.user!.id) as Record<string, unknown> | undefined;
 
     if (!order) {
