@@ -1,13 +1,12 @@
 import React, { useState } from 'react';
-import { Bike, KeyRound, Mail, Phone, ShieldCheck, Store, User as UserIcon, X } from 'lucide-react';
+import { KeyRound, Mail, Phone, ShieldCheck, User as UserIcon, X } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
 import { apiRequest } from '../lib/api.ts';
-import type { Driver, Shop, User, UserRole } from '../types.ts';
+import type { Driver, Shop, User } from '../types.ts';
 
 export function AuthModal() {
   const { authModalOpen, setAuthModalOpen, loginWithPayload, switchDemoPersona, pushToast } = useApp();
   const [mode, setMode] = useState<'login' | 'register' | 'otp'>('login');
-  const [role, setRole] = useState<UserRole>('customer');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
@@ -32,6 +31,10 @@ export function AuthModal() {
             body: JSON.stringify({ identifier: email, password }),
           }
         );
+        if (res.user.role !== 'customer') {
+          setError('Please sign in with a customer account. Shop owners can manage stores at zaplocalowner.vercel.app.');
+          return;
+        }
         loginWithPayload(res);
         pushToast(`Welcome back, ${res.user.name}`, undefined, 'success');
       } else {
@@ -39,11 +42,11 @@ export function AuthModal() {
           '/auth/register',
           {
             method: 'POST',
-            body: JSON.stringify({ name, email, phone, password, role }),
+            body: JSON.stringify({ name, email, phone, password, role: 'customer' }),
           }
         );
         loginWithPayload(res);
-        pushToast('Account created', `Signed in to ${role.replace('_', ' ')} portal`, 'success');
+        pushToast('Account created', 'Welcome to ZapLocal!', 'success');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
@@ -81,6 +84,10 @@ export function AuthModal() {
           body: JSON.stringify({ phone, otp, name }),
         }
       );
+      if (res.user.role !== 'customer') {
+        setError('Please sign in with a customer mobile number.');
+        return;
+      }
       loginWithPayload(res);
       pushToast('Mobile verified', `Signed in as ${res.user.name}`, 'success');
     } catch (err) {
@@ -90,13 +97,9 @@ export function AuthModal() {
     }
   };
 
-  const demoPersonas = [
-    { key: 'customer_rahul', label: 'Rahul Sharma', sub: 'Customer (Has RAHUL50 coupon)', icon: UserIcon },
-    { key: 'customer_priya', label: 'Priya Nair', sub: 'Customer', icon: UserIcon },
-    { key: 'shop_ananya', label: 'Ananya Patel', sub: 'Shop Owner · GreenLeaf Mart', icon: Store },
-    { key: 'shop_kabir', label: 'Kabir Mehta', sub: 'Shop Owner · Artisan Crust', icon: Store },
-    { key: 'driver_vikram', label: 'Vikram Singh', sub: 'Driver · Electric Scooter', icon: Bike },
-    { key: 'driver_arjun', label: 'Arjun Rao', sub: 'Driver · E-Bike', icon: Bike },
+  const demoCustomers = [
+    { key: 'customer_rahul', label: 'Rahul Sharma', sub: 'Customer (Has RAHUL50 coupon)' },
+    { key: 'customer_priya', label: 'Priya Nair', sub: 'Customer' },
   ];
 
   return (
@@ -104,9 +107,9 @@ export function AuthModal() {
       <div className="bg-white rounded-2xl border border-violet-200 w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl">
         <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200">
           <div>
-            <h2 className="text-lg font-bold text-zinc-900">Sign In or Switch Portal</h2>
+            <h2 className="text-lg font-bold text-zinc-900">Sign In to ZapLocal</h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Connect as a Customer, Shop Owner, or Delivery Driver on the shared live network.
+              Order fresh groceries and neighbourhood essentials with live order tracking.
             </p>
           </div>
           <button
@@ -120,31 +123,28 @@ export function AuthModal() {
         </div>
 
         <div className="p-6 space-y-6">
-          {/* Quick Portal Switcher for Instant End-to-End Testing */}
+          {/* Quick Customer Switcher */}
           <div>
             <div className="text-xs font-semibold text-violet-900 mb-2.5">
-              Quick Switch Active Account (Shared Real-Time Database)
+              Quick Switch Customer Account
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {demoPersonas.map((p) => {
-                const Icon = p.icon;
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    onClick={() => switchDemoPersona(p.key)}
-                    className="flex items-center gap-3 p-3 rounded-xl border border-violet-200/80 hover:border-violet-500 hover:bg-violet-50/60 text-left transition-colors"
-                  >
-                    <div className="w-9 h-9 rounded-lg bg-violet-100 text-violet-800 flex items-center justify-center shrink-0">
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-zinc-900 truncate">{p.label}</div>
-                      <div className="text-xs text-zinc-500 truncate">{p.sub}</div>
-                    </div>
-                  </button>
-                );
-              })}
+              {demoCustomers.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => switchDemoPersona(p.key)}
+                  className="flex items-center gap-3 p-3 rounded-xl border border-violet-200/80 hover:border-violet-500 hover:bg-violet-50/60 text-left transition-colors"
+                >
+                  <div className="w-9 h-9 rounded-lg bg-violet-100 text-violet-800 flex items-center justify-center shrink-0">
+                    <UserIcon className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-zinc-900 truncate">{p.label}</div>
+                    <div className="text-xs text-zinc-500 truncate">{p.sub}</div>
+                  </div>
+                </button>
+              ))}
             </div>
           </div>
 
@@ -258,25 +258,6 @@ export function AuthModal() {
               </form>
             ) : (
               <form onSubmit={handlePasswordSubmit} className="space-y-3">
-                {mode === 'register' && (
-                  <div className="grid grid-cols-3 gap-2">
-                    {(['customer', 'shop_owner', 'driver'] as UserRole[]).map((r) => (
-                      <button
-                        key={r}
-                        type="button"
-                        onClick={() => setRole(r)}
-                        className={`py-2.5 px-3 rounded-xl text-xs font-semibold border transition-colors ${
-                          role === r
-                            ? 'bg-violet-800 text-white border-violet-800'
-                            : 'bg-white text-zinc-700 border-zinc-300 hover:border-violet-400'
-                        }`}
-                      >
-                        {r === 'customer' ? 'Customer' : r === 'shop_owner' ? 'Shop Owner' : 'Delivery Driver'}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {mode === 'register' && (
                     <div>

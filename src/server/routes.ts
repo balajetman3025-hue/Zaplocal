@@ -1053,6 +1053,8 @@ export function createApiRouter() {
       shop.id);
 
     const updated = await db.get('SELECT * FROM shops WHERE id = ?', shop.id);
+    const io = getSocketServer();
+    if (io) io.emit('shop:updated', { shopId: shop.id, shop: updated });
     res.json({ shop: updated });
   }));
 
@@ -1123,6 +1125,8 @@ export function createApiRouter() {
       now);
 
     const product = await db.get('SELECT * FROM products WHERE id = ?', id);
+    const io = getSocketServer();
+    if (io) io.emit('catalog:updated', { action: 'created', shopId: shop.id, productId: id });
     res.status(201).json({ product });
   }));
 
@@ -1161,6 +1165,8 @@ export function createApiRouter() {
       shop.id);
 
     const product = await db.get('SELECT * FROM products WHERE id = ?', existing.id);
+    const io = getSocketServer();
+    if (io) io.emit('catalog:updated', { action: 'updated', shopId: shop.id, productId: existing.id });
     res.json({ product });
   }));
 
@@ -1174,10 +1180,14 @@ export function createApiRouter() {
     if (orderItemRef) {
       // Soft-disable if referenced by historical orders
       await db.run('UPDATE products SET is_available = 0, stock_qty = 0 WHERE id = ? AND shop_id = ?', req.params.id, shop.id);
+      const io = getSocketServer();
+      if (io) io.emit('catalog:updated', { action: 'archived', shopId: shop.id, productId: req.params.id });
       res.json({ ok: true, archived: true });
       return;
     }
     await db.run('DELETE FROM products WHERE id = ? AND shop_id = ?', req.params.id, shop.id);
+    const io = getSocketServer();
+    if (io) io.emit('catalog:updated', { action: 'deleted', shopId: shop.id, productId: req.params.id });
     res.json({ ok: true });
   }));
 
@@ -1444,15 +1454,15 @@ export function createApiRouter() {
     }
 
     const nextStatus = sanitizeText(req.body.status, 40) as OrderStatus;
-    const allowedShopStatuses = ['accepted', 'preparing', 'ready_for_pickup', 'rejected'];
+    const allowedShopStatuses = ['accepted', 'preparing', 'ready_for_pickup', 'out_for_delivery', 'delivered', 'rejected', 'cancelled'];
     if (!allowedShopStatuses.includes(nextStatus)) {
       res.status(400).json({ error: 'Invalid shop order status transition.' });
       return;
     }
 
     const now = new Date().toISOString();
-    if (nextStatus === 'rejected') {
-      // Restore stock when shop rejects placed order
+    if (nextStatus === 'rejected' || nextStatus === 'cancelled') {
+      // Restore stock when shop rejects/cancels placed order
       await db.transaction(async (tx) => {
         const items = await tx.all('SELECT product_id, quantity FROM order_items WHERE order_id = ?', order.id) as Array<{
           product_id: string;
@@ -1461,7 +1471,12 @@ export function createApiRouter() {
         for (const item of items) {
           await tx.run('UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?', item.quantity, item.product_id);
         }
-        await tx.run('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?', 'rejected', now, order.id);
+        await tx.run('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?', nextStatus, now, order.id);
+      });
+    } else if (nextStatus === 'delivered') {
+      await db.transaction(async (tx) => {
+        await tx.run("UPDATE orders SET order_status = 'delivered', payment_status = 'paid', updated_at = ? WHERE id = ?", now, order.id);
+        await tx.run("UPDATE payments SET status = 'paid' WHERE order_id = ?", order.id);
       });
     } else {
       await db.run('UPDATE orders SET order_status = ?, updated_at = ? WHERE id = ?', nextStatus, now, order.id);
@@ -1472,7 +1487,10 @@ export function createApiRouter() {
       accepted: 'accepted your order',
       preparing: 'started packing your order',
       ready_for_pickup: 'marked your order ready for driver pickup',
+      out_for_delivery: 'dispatched your order out for delivery',
+      delivered: 'marked your order delivered',
       rejected: 'could not fulfill your order (stock restored)',
+      cancelled: 'cancelled your order (stock restored)',
     };
 
     await notifyUser({

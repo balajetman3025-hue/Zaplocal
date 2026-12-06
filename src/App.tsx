@@ -1,19 +1,13 @@
 import React, { useState } from 'react';
-import { Bell, Bike, CheckCircle2, Info, Store, User as UserIcon, X, AlertCircle } from 'lucide-react';
+import { Bell, CheckCircle2, Info, ShoppingBag, X, AlertCircle } from 'lucide-react';
 import { AuthModal } from './components/AuthModal.tsx';
 import { CustomerPortal } from './components/CustomerPortal.tsx';
-import { DriverPortal } from './components/DriverPortal.tsx';
-import { ShopOwnerPortal } from './components/ShopOwnerPortal.tsx';
 import { AppProvider, useApp } from './context/AppContext.tsx';
-import type { UserRole } from './types.ts';
 
 function PlatformShell() {
   const {
     user,
-    activePortal,
-    setActivePortal,
     setAuthModalOpen,
-    switchDemoPersona,
     notifications,
     unreadCount,
     markAllNotificationsRead,
@@ -23,47 +17,19 @@ function PlatformShell() {
 
   const [notifOpen, setNotifOpen] = useState(false);
 
-  const handlePortalSwitch = async (targetRole: UserRole) => {
-    if (user?.role === targetRole) {
-      setActivePortal(targetRole);
-      return;
-    }
-    // Seamlessly switch to the matching role account or open AuthModal
-    const defaultPersona: Record<UserRole, string> = {
-      customer: 'customer_rahul',
-      shop_owner: 'shop_ananya',
-      driver: 'driver_vikram',
-    };
-    await switchDemoPersona(defaultPersona[targetRole]);
-  };
-
   return (
     <div className="min-h-screen bg-[#FAFAFD] text-zinc-900">
-      {/* Unified Ecosystem Switcher Bar (non-sticky so mobile sticky budget stays <15%) */}
+      {/* Customer Top Bar */}
       <div className="bg-violet-950 text-violet-100 text-xs border-b border-violet-900">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-1.5 overflow-x-auto">
-            {[
-              { role: 'customer' as UserRole, label: 'Customer Portal', icon: UserIcon },
-              { role: 'shop_owner' as UserRole, label: 'Shop Owner Portal', icon: Store },
-              { role: 'driver' as UserRole, label: 'Delivery Driver Portal', icon: Bike },
-            ].map((item) => {
-              const Icon = item.icon;
-              const isActive = activePortal === item.role;
-              return (
-                <button
-                  key={item.role}
-                  type="button"
-                  onClick={() => handlePortalSwitch(item.role)}
-                  className={`px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
-                    isActive ? 'bg-white text-violet-950' : 'text-violet-200 hover:bg-violet-900 hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-2">
+            <span className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 bg-white text-violet-950 whitespace-nowrap">
+              <ShoppingBag className="w-3.5 h-3.5" />
+              <span>ZapLocal</span>
+            </span>
+            <span className="hidden sm:inline text-violet-200/90">
+              Hyperlocal delivery from neighbourhood stores in minutes
+            </span>
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
@@ -118,16 +84,14 @@ function PlatformShell() {
               onClick={() => setAuthModalOpen(true)}
               className="px-3 py-1.5 rounded-lg bg-violet-800 hover:bg-violet-700 text-white font-semibold whitespace-nowrap"
             >
-              {user ? `${user.name} · Switch` : 'Sign In'}
+              {user ? `${user.name} · Account` : 'Sign In'}
             </button>
           </div>
         </div>
       </div>
 
-      {/* Active Portal View */}
-      {activePortal === 'customer' && <CustomerPortal onOpenPortalModal={() => setAuthModalOpen(true)} />}
-      {activePortal === 'shop_owner' && <ShopOwnerPortal onOpenPortalModal={() => setAuthModalOpen(true)} />}
-      {activePortal === 'driver' && <DriverPortal onOpenPortalModal={() => setAuthModalOpen(true)} />}
+      {/* Customer Storefront */}
+      <CustomerPortal onOpenPortalModal={() => setAuthModalOpen(true)} />
 
       <AuthModal />
 

@@ -149,11 +149,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (async () => {
       try {
         const res = await apiRequest<{ user: User; shop: Shop | null; driver: Driver | null }>('/auth/me');
+        if (res.user.role !== 'customer') {
+          throw new Error('Customer portal requires a customer session');
+        }
         if (mounted) {
           setUser(res.user);
           setShop(res.shop);
           setDriver(res.driver);
-          setActivePortal(res.user.role);
+          setActivePortal('customer');
         }
       } catch {
         setApiToken(null);
@@ -228,6 +231,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
 
     s.on('categories:updated', () => {
+      setRealtimeVersion((v) => v + 1);
+    });
+
+    s.on('catalog:updated', () => {
+      setRealtimeVersion((v) => v + 1);
+    });
+
+    s.on('shop:updated', () => {
       setRealtimeVersion((v) => v + 1);
     });
 

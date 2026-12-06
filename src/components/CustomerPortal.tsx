@@ -186,6 +186,25 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
     loadCustomerData();
   }, [loadCustomerData, realtimeVersion]);
 
+  useEffect(() => {
+    if (!selectedShop?.id || realtimeVersion === 0) return;
+    apiRequest<{
+      shop: Shop;
+      products: Product[];
+      coupons: Coupon[];
+      reviews: Array<{ id: string; customer_name: string; rating: number; comment: string; created_at: string }>;
+    }>(`/shops/${selectedShop.id}`)
+      .then((res) => {
+        setSelectedShop(res.shop);
+        setShopDetailProducts(res.products);
+        setShopDetailCoupons(res.coupons);
+        setShopReviews(res.reviews);
+      })
+      .catch(() => {
+        // Ignore transient refresh errors
+      });
+  }, [realtimeVersion, selectedShop?.id]);
+
   const openShopDetail = async (shop: Shop) => {
     try {
       const res = await apiRequest<{
