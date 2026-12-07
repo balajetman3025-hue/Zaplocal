@@ -245,18 +245,20 @@ export function AuthModal() {
               >
                 Create Account
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('otp');
-                  setError('');
-                }}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                  mode === 'otp' ? 'bg-white text-violet-950 shadow-sm' : 'text-zinc-600 hover:text-zinc-900'
-                }`}
-              >
-                Mobile OTP
-              </button>
+              {import.meta.env.DEV && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('otp');
+                    setError('');
+                  }}
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    mode === 'otp' ? 'bg-white text-violet-950 shadow-sm' : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  Mobile OTP
+                </button>
+              )}
             </div>
 
             {error && (

@@ -215,6 +215,11 @@ CREATE TABLE IF NOT EXISTS public.wishlists (
   UNIQUE (customer_id, product_id)
 );
 
+CREATE TABLE IF NOT EXISTS public.revoked_tokens (
+  jti TEXT PRIMARY KEY,
+  expires_at BIGINT NOT NULL
+);
+
 -- Foreign key & query indexes
 CREATE INDEX IF NOT EXISTS idx_shops_owner ON public.shops(owner_id);
 CREATE INDEX IF NOT EXISTS idx_products_shop ON public.products(shop_id);
@@ -257,3 +262,4 @@ ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.wishlists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.revoked_tokens ENABLE ROW LEVEL SECURITY;

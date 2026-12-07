@@ -30,4 +30,6 @@ export interface JwtPayload {
   sub: string;
   role: UserRole;
   email: string;
+  jti?: string;
+  exp?: number;
 }

@@ -127,7 +127,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
   useEffect(() => {
     if (user) {
       setEditName(user.name);
-      setEditPhone(user.phone);
+      setEditPhone(user.phone?.startsWith('pending_') ? '' : user.phone || '');
     }
   }, [user]);
 
@@ -335,7 +335,7 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
           delivery_address: customerLocation.address,
           delivery_lat: customerLocation.lat,
           delivery_lng: customerLocation.lng,
-          customer_phone: user.phone,
+          customer_phone: user.phone?.startsWith('pending_') ? '' : user.phone,
         }),
       });
 

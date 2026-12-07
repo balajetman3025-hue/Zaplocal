@@ -8,8 +8,10 @@ import path from 'path';
 import {
   authenticate,
   clearSessionCookie,
+  extractBearerOrCookieToken,
   optionalAuthenticate,
   requireRole,
+  revokeToken,
   setSessionCookie,
   signToken,
   type AuthedRequest,
@@ -23,22 +25,36 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-const allowedExts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const allowedMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, uploadsDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const safeExt = allowedExts.has(ext) ? ext : '.jpg';
-    cb(null, `${crypto.randomUUID()}${safeExt}`);
-  },
-});
+function detectImageExt(buf: Buffer): '.jpg' | '.png' | '.webp' | null {
+  if (buf.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return '.jpg';
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return '.png';
+  }
+  // WebP: RIFF....WEBP
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return '.webp';
+  }
+  return null;
+}
 
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 6 },
   fileFilter: (_req, file, cb) => {
     if (allowedMimes.has(file.mimetype)) {
@@ -49,19 +65,56 @@ const upload = multer({
   },
 });
 
-const otpStore = new Map<string, { code: string; expiresAt: number }>();
+const otpStore = new Map<string, { code: string; expiresAt: number; attempts: number }>();
 
 const authLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 40,
+  max: 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many authentication attempts. Please wait a moment.' },
 });
 
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many upload requests. Please wait a moment.' },
+});
+
+const orderLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many order requests. Please wait a moment.' },
+});
+
 function sanitizeText(val: unknown, maxLen = 300): string {
   if (typeof val !== 'string') return '';
   return val.trim().slice(0, maxLen);
+}
+
+function sanitizeImageUrl(val: unknown, fallback = ''): string {
+  const s = sanitizeText(val, 400);
+  if (!s) return fallback;
+  if (s.startsWith('/uploads/') || s.startsWith('/src/assets/')) {
+    return s;
+  }
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 const asyncHandler =
@@ -125,14 +178,26 @@ export function createApiRouter() {
     })
   );
 
-  // Secure image upload endpoint
-  router.post('/uploads', authenticate, upload.array('files', 6), asyncHandler(async (req, res) => {
+  // Secure image upload endpoint with binary magic-byte verification
+  router.post('/uploads', authenticate, uploadLimiter, upload.array('files', 6), asyncHandler(async (req, res) => {
     const files = (req.files as Express.Multer.File[]) || [];
     if (files.length === 0) {
       res.status(400).json({ error: 'Please select at least one valid image file.' });
       return;
     }
-    const urls = files.map((f) => `/uploads/${path.basename(f.filename)}`);
+
+    const urls: string[] = [];
+    for (const file of files) {
+      const verifiedExt = detectImageExt(file.buffer);
+      if (!verifiedExt) {
+        res.status(400).json({ error: 'Invalid image signature. Only real JPG, PNG, and WebP images are allowed.' });
+        return;
+      }
+      const filename = `${crypto.randomUUID()}${verifiedExt}`;
+      const targetPath = path.resolve(uploadsDir, filename);
+      await fs.promises.writeFile(targetPath, file.buffer);
+      urls.push(`/uploads/${filename}`);
+    }
     res.json({ urls });
   }));
 
@@ -156,11 +221,11 @@ export function createApiRouter() {
     const password = typeof req.body.password === 'string' ? req.body.password : '';
     const role = (req.body.role as UserRole) || 'customer';
 
-    if (!name || !email || !phone || password.length < 6) {
-      res.status(400).json({ error: 'Name, email, phone, and a password (min 6 chars) are required.' });
+    if (!name || !email || !isValidEmail(email) || phone.length < 7 || password.length < 6) {
+      res.status(400).json({ error: 'Valid name, email, phone, and password (min 6 chars) are required.' });
       return;
     }
-    if (!['customer', 'shop_owner', 'driver'].includes(role)) {
+    if (!['customer', 'shop_owner'].includes(role)) {
       res.status(400).json({ error: 'Invalid account role.' });
       return;
     }
@@ -234,25 +299,51 @@ export function createApiRouter() {
   }));
 
   router.post('/auth/otp/request', authLimiter, asyncHandler(async (req, res) => {
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEV_OTP !== 'true') {
+      res.status(501).json({
+        error: 'SMS OTP is not enabled in production. Please use Continue with Google or Email Code (OTP).',
+      });
+      return;
+    }
     const phone = sanitizeText(req.body.phone, 24);
     if (!phone || phone.length < 8) {
       res.status(400).json({ error: 'Please enter a valid mobile number.' });
       return;
     }
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    otpStore.set(phone, { code, expiresAt: Date.now() + 5 * 60 * 1000 });
+    const code = String(crypto.randomInt(100000, 1000000));
+    otpStore.set(phone, { code, expiresAt: Date.now() + 5 * 60 * 1000, attempts: 0 });
     res.json({
       message: 'Verification OTP sent to your mobile number.',
-      dev_otp_hint: code,
+      ...(process.env.NODE_ENV !== 'production' ? { dev_otp_hint: code } : {}),
     });
   }));
 
   router.post('/auth/otp/verify', authLimiter, asyncHandler(async (req, res) => {
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_DEV_OTP !== 'true') {
+      res.status(501).json({
+        error: 'SMS OTP is not enabled in production. Please use Continue with Google or Email Code (OTP).',
+      });
+      return;
+    }
     const phone = sanitizeText(req.body.phone, 24);
     const otp = sanitizeText(req.body.otp, 8);
     const name = sanitizeText(req.body.name, 80);
     const record = otpStore.get(phone);
-    if (!record || record.expiresAt < Date.now() || record.code !== otp) {
+    if (!record || record.expiresAt < Date.now()) {
+      otpStore.delete(phone);
+      res.status(400).json({ error: 'Invalid or expired OTP.' });
+      return;
+    }
+    const codeMatch =
+      record.code.length === otp.length &&
+      crypto.timingSafeEqual(Buffer.from(record.code), Buffer.from(otp));
+    if (!codeMatch) {
+      record.attempts += 1;
+      if (record.attempts >= 5) {
+        otpStore.delete(phone);
+        res.status(429).json({ error: 'Too many invalid OTP attempts. Request a new OTP.' });
+        return;
+      }
       res.status(400).json({ error: 'Invalid or expired OTP.' });
       return;
     }
@@ -283,8 +374,12 @@ export function createApiRouter() {
     res.json({ token, user: row, shop, driver });
   }));
 
-  // Seamless demo persona login for testing all 3 interconnected portals
+  // Demo persona login disabled in production
   router.post('/auth/demo-login', authLimiter, asyncHandler(async (req, res) => {
+    if (process.env.NODE_ENV === 'production') {
+      res.status(403).json({ error: 'Demo login is disabled in production.' });
+      return;
+    }
     const persona = sanitizeText(req.body.persona, 40);
     const personaToUserId: Record<string, string> = {
       customer_rahul: 'usr_customer_rahul',
@@ -313,7 +408,9 @@ export function createApiRouter() {
     res.json({ token, user, shop, driver });
   }));
 
-  router.post('/auth/logout', asyncHandler(async (_req, res) => {
+  router.post('/auth/logout', asyncHandler(async (req, res) => {
+    const { token } = extractBearerOrCookieToken(req);
+    await revokeToken(token);
     clearSessionCookie(res);
     res.json({ ok: true });
   }));
@@ -826,24 +923,50 @@ export function createApiRouter() {
     });
   }));
 
-  router.post('/orders', authenticate, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+  router.post('/orders', authenticate, orderLimiter, requireRole('customer', 'shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
     const shopId = sanitizeText(req.body.shop_id, 60);
     const itemsInput = Array.isArray(req.body.items) ? req.body.items : [];
     const couponCode = sanitizeText(req.body.coupon_code, 40).toUpperCase();
     const paymentMethod = (req.body.payment_method as PaymentMethod) || 'cod';
     const paymentRef = sanitizeText(req.body.payment_ref, 120);
+    const razorpayOrderId = sanitizeText(req.body.razorpay_order_id, 120);
+    const razorpayPaymentId = sanitizeText(req.body.razorpay_payment_id, 120);
+    const razorpaySignature = sanitizeText(req.body.razorpay_signature, 200);
     const deliveryAddress = sanitizeText(req.body.delivery_address, 300);
-    const deliveryLat = Number(req.body.delivery_lat) || 12.9784;
-    const deliveryLng = Number(req.body.delivery_lng) || 77.6408;
+    const deliveryLat = Number.isFinite(Number(req.body.delivery_lat)) ? Number(req.body.delivery_lat) : 12.9784;
+    const deliveryLng = Number.isFinite(Number(req.body.delivery_lng)) ? Number(req.body.delivery_lng) : 77.6408;
     const customerPhone = sanitizeText(req.body.customer_phone, 24) || req.user!.phone;
 
-    if (!shopId || itemsInput.length === 0 || !deliveryAddress) {
-      res.status(400).json({ error: 'Shop, cart items, and delivery address are required.' });
+    if (!shopId || itemsInput.length === 0 || itemsInput.length > 50 || !deliveryAddress) {
+      res.status(400).json({ error: 'Shop, valid cart items (1-50), and delivery address are required.' });
       return;
     }
     if (!['cod', 'upi', 'razorpay'].includes(paymentMethod)) {
       res.status(400).json({ error: 'Unsupported payment method.' });
       return;
+    }
+
+    // Verify Razorpay cryptographic signature whenever live Razorpay credentials are configured
+    const rzpSecret = process.env.RAZORPAY_KEY_SECRET || '';
+    const rzpKeyId = process.env.RAZORPAY_KEY_ID || '';
+    let verifiedLivePayment = false;
+    if (paymentMethod === 'razorpay' && rzpKeyId && rzpSecret) {
+      if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+        res.status(400).json({ error: 'Missing Razorpay payment signature fields.' });
+        return;
+      }
+      const expectedSig = crypto
+        .createHmac('sha256', rzpSecret)
+        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+        .digest('hex');
+      const sigOk =
+        expectedSig.length === razorpaySignature.length &&
+        crypto.timingSafeEqual(Buffer.from(expectedSig), Buffer.from(razorpaySignature));
+      if (!sigOk) {
+        res.status(400).json({ error: 'Invalid Razorpay payment signature.' });
+        return;
+      }
+      verifiedLivePayment = true;
     }
 
     const shop = await db.get('SELECT * FROM shops WHERE id = ?', shopId) as Record<string, unknown> | undefined;
@@ -871,13 +994,13 @@ export function createApiRouter() {
 
         for (const rawItem of itemsInput) {
           const productId = sanitizeText(rawItem.product_id, 60);
-          const qty = Math.floor(Number(rawItem.quantity));
+          const qty = Number(rawItem.quantity);
           const variant = sanitizeText(rawItem.variant, 60);
-          if (!productId || !Number.isFinite(qty) || qty <= 0) {
-            throw new Error('Invalid cart item quantity.');
+          if (!productId || !Number.isInteger(qty) || qty < 1 || qty > 100) {
+            throw new Error('Invalid cart item quantity (must be between 1 and 100).');
           }
 
-          const product = await db.get('SELECT * FROM products WHERE id = ? AND shop_id = ?', productId, shopId) as Record<string, unknown> | undefined;
+          const product = await tx.get('SELECT * FROM products WHERE id = ? AND shop_id = ?', productId, shopId) as Record<string, unknown> | undefined;
 
           if (!product) {
             throw new Error('One or more items do not belong to the selected shop.');
@@ -886,8 +1009,8 @@ export function createApiRouter() {
             throw new Error(`${product.name} is currently unavailable.`);
           }
 
-          // Atomic stock decrement preventing race conditions / negative stock
-          const stockResult = await db.run(`
+          // Atomic stock decrement inside transaction preventing race conditions / negative stock
+          const stockResult = await tx.run(`
               UPDATE products
               SET stock_qty = stock_qty - ?, sales_count = sales_count + ?
               WHERE id = ? AND stock_qty >= ?
@@ -917,7 +1040,7 @@ export function createApiRouter() {
         let couponId: string | null = null;
 
         if (couponCode) {
-          const coupon = await db.get('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?', couponCode, shopId) as Record<string, unknown> | undefined;
+          const coupon = await tx.get('SELECT * FROM coupons WHERE upper(code) = ? AND shop_id = ?', couponCode, shopId) as Record<string, unknown> | undefined;
 
           if (!coupon || !coupon.is_active) {
             throw new Error(`Coupon ${couponCode} is invalid or inactive.`);
@@ -933,7 +1056,7 @@ export function createApiRouter() {
             throw new Error(`Minimum order ₹${coupon.min_order_value} required for ${couponCode}.`);
           }
 
-          const couponInc = await db.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ? AND used_count < usage_limit', coupon.id);
+          const couponInc = await tx.run('UPDATE coupons SET used_count = used_count + 1 WHERE id = ? AND is_active = 1 AND used_count < usage_limit', coupon.id);
           if (couponInc.changes === 0) {
             throw new Error(`Coupon ${couponCode} usage limit reached.`);
           }
@@ -948,10 +1071,14 @@ export function createApiRouter() {
         const finalAmount = Math.max(0, Math.round((subtotal - discountAmount + deliveryFee + taxAmount) * 100) / 100);
 
         const orderId = `ord_${crypto.randomUUID().slice(0, 12)}`;
-        const orderCode = `ZAP-${Math.floor(1000 + Math.random() * 9000)}`;
+        const orderCode = `ZAP-${crypto.randomInt(1000, 10000)}`;
         const now = new Date().toISOString();
-        const paymentStatus = paymentMethod === 'cod' ? 'pending' : 'paid';
-        const txRef = paymentRef || (paymentMethod === 'cod' ? `cod_${orderCode}` : `${paymentMethod}_${crypto.randomUUID().slice(0, 10)}`);
+        const paymentStatus = verifiedLivePayment
+          ? 'paid'
+          : paymentMethod === 'cod' || process.env.NODE_ENV === 'production'
+          ? 'pending'
+          : 'paid';
+        const txRef = razorpayPaymentId || paymentRef || (paymentMethod === 'cod' ? `cod_${orderCode}` : `${paymentMethod}_${crypto.randomUUID().slice(0, 10)}`);
 
         await tx.run(`
           INSERT INTO orders (
@@ -1125,7 +1252,7 @@ export function createApiRouter() {
     const lat = Number(req.body.lat) || 12.9718;
     const lng = Number(req.body.lng) || 77.6412;
     const delivery_radius_km = Math.min(25, Math.max(1, Number(req.body.delivery_radius_km) || 8));
-    const image_url = sanitizeText(req.body.image_url, 300) || '/src/assets/images/shop_fresh_mart_1795780229918.jpg';
+    const image_url = sanitizeImageUrl(req.body.image_url, '/src/assets/images/shop_fresh_mart_1795780229918.jpg');
     const opening_hours = sanitizeText(req.body.opening_hours, 10) || '07:00';
     const closing_hours = sanitizeText(req.body.closing_hours, 10) || '23:00';
     const category = sanitizeText(req.body.category, 60) || 'Groceries & Produce';
@@ -1192,7 +1319,7 @@ export function createApiRouter() {
       req.body.lat !== undefined ? Number(req.body.lat) : shop.lat,
       req.body.lng !== undefined ? Number(req.body.lng) : shop.lng,
       req.body.delivery_radius_km !== undefined ? Number(req.body.delivery_radius_km) : shop.delivery_radius_km,
-      sanitizeText(req.body.image_url, 300) || shop.image_url,
+      sanitizeImageUrl(req.body.image_url, String(shop.image_url)),
       sanitizeText(req.body.opening_hours, 10) || shop.opening_hours,
       sanitizeText(req.body.closing_hours, 10) || shop.closing_hours,
       req.body.is_open !== undefined ? (req.body.is_open ? 1 : 0) : shop.is_open,
@@ -1208,8 +1335,20 @@ export function createApiRouter() {
     res.json({ shop: updated });
   }));
 
-  router.get('/shop/customers', authenticate, requireRole('shop_owner'), asyncHandler(async (_req, res) => {
-    const customers = await db.all("SELECT id, name, email, phone, created_at FROM users WHERE role = 'customer' ORDER BY name ASC");
+  router.get('/shop/customers', authenticate, requireRole('shop_owner'), asyncHandler(async (req: AuthedRequest, res) => {
+    const shop = await db.get('SELECT id FROM shops WHERE owner_id = ?', req.user!.id) as { id: string } | undefined;
+    if (!shop) {
+      res.json({ customers: [] });
+      return;
+    }
+    const customers = await db.all(
+      `SELECT DISTINCT u.id, u.name, u.phone, u.created_at
+       FROM users u
+       JOIN orders o ON o.customer_id = u.id
+       WHERE o.shop_id = ?
+       ORDER BY u.name ASC`,
+      shop.id
+    );
     res.json({ customers });
   }));
 
@@ -1240,16 +1379,20 @@ export function createApiRouter() {
     const description = sanitizeText(req.body.description, 500);
     const category_id = sanitizeText(req.body.category_id, 60) || 'cat_produce';
     const selling_price = Number(req.body.selling_price);
-    const original_price = Number(req.body.original_price) || selling_price;
-    const stock_qty = Math.max(0, Math.floor(Number(req.body.stock_qty) || 0));
+    const rawOrig = req.body.original_price !== undefined ? Number(req.body.original_price) : selling_price;
+    const original_price = Number.isFinite(rawOrig) && rawOrig >= selling_price ? rawOrig : selling_price;
+    const stock_qty = Math.min(100000, Math.max(0, Math.floor(Number(req.body.stock_qty) || 0)));
     const is_available = req.body.is_available === false ? 0 : 1;
-    const variants = Array.isArray(req.body.variants) ? req.body.variants : ['Standard Pack'];
-    const images = Array.isArray(req.body.images) && req.body.images.length > 0
-      ? req.body.images
-      : ['/src/assets/images/product_avocado_produce_1795780230100.jpg'];
+    const variants = Array.isArray(req.body.variants)
+      ? req.body.variants.map((v: unknown) => sanitizeText(v, 60)).filter(Boolean).slice(0, 10)
+      : ['Standard Pack'];
+    const rawImages = Array.isArray(req.body.images)
+      ? req.body.images.map((u: unknown) => sanitizeImageUrl(u)).filter(Boolean).slice(0, 6)
+      : [];
+    const images = rawImages.length > 0 ? rawImages : ['/src/assets/images/product_avocado_produce_1795780230100.jpg'];
 
-    if (!name || !selling_price || selling_price <= 0) {
-      res.status(400).json({ error: 'Product name and valid selling price are required.' });
+    if (!name || !Number.isFinite(selling_price) || selling_price <= 0 || selling_price > 1000000) {
+      res.status(400).json({ error: 'Product name and valid selling price (greater than 0) are required.' });
       return;
     }
 
@@ -1296,6 +1439,21 @@ export function createApiRouter() {
 
     const selling_price = req.body.selling_price !== undefined ? Number(req.body.selling_price) : Number(existing.selling_price);
     const original_price = req.body.original_price !== undefined ? Number(req.body.original_price) : Number(existing.original_price);
+    if (!Number.isFinite(selling_price) || selling_price <= 0 || selling_price > 1000000) {
+      res.status(400).json({ error: 'Selling price must be a positive number.' });
+      return;
+    }
+    const safeOriginal = Number.isFinite(original_price) && original_price >= selling_price ? original_price : selling_price;
+    const safeStock =
+      req.body.stock_qty !== undefined
+        ? Math.min(100000, Math.max(0, Math.floor(Number(req.body.stock_qty) || 0)))
+        : existing.stock_qty;
+    const safeVariants = Array.isArray(req.body.variants)
+      ? JSON.stringify(req.body.variants.map((v: unknown) => sanitizeText(v, 60)).filter(Boolean).slice(0, 10))
+      : existing.variants_json;
+    const safeImages = Array.isArray(req.body.images)
+      ? JSON.stringify(req.body.images.map((u: unknown) => sanitizeImageUrl(u)).filter(Boolean).slice(0, 6))
+      : existing.images_json;
 
     await db.run(`
       UPDATE products SET
@@ -1306,11 +1464,11 @@ export function createApiRouter() {
       req.body.description !== undefined ? sanitizeText(req.body.description, 500) : existing.description,
       sanitizeText(req.body.category_id, 60) || existing.category_id,
       selling_price,
-      Math.max(selling_price, original_price),
-      req.body.stock_qty !== undefined ? Math.max(0, Math.floor(Number(req.body.stock_qty))) : existing.stock_qty,
+      safeOriginal,
+      safeStock,
       req.body.is_available !== undefined ? (req.body.is_available ? 1 : 0) : existing.is_available,
-      Array.isArray(req.body.variants) ? JSON.stringify(req.body.variants) : existing.variants_json,
-      Array.isArray(req.body.images) ? JSON.stringify(req.body.images) : existing.images_json,
+      safeVariants,
+      safeImages,
       existing.id,
       shop.id);
 
@@ -1582,7 +1740,9 @@ export function createApiRouter() {
   }));
 
   router.get('/shop/drivers/available', authenticate, requireRole('shop_owner'), asyncHandler(async (_req, res) => {
-    const drivers = await db.all("SELECT * FROM drivers WHERE verification_status = 'verified' ORDER BY is_online DESC, total_deliveries DESC");
+    const drivers = await db.all(
+      "SELECT id, full_name, vehicle_type, vehicle_number, is_online, total_deliveries FROM drivers WHERE verification_status = 'verified' ORDER BY is_online DESC, total_deliveries DESC"
+    );
     res.json({ drivers });
   }));
 
