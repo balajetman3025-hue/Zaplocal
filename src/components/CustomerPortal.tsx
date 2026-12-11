@@ -575,9 +575,10 @@ export function CustomerPortal({ onOpenPortalModal }: { onOpenPortalModal: () =>
               setSelectedShop(null);
               setTab('home');
             }}
-            className="text-xl font-extrabold tracking-tight text-violet-950 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-xl font-extrabold tracking-tight text-violet-950 whitespace-nowrap shrink-0"
           >
-            ZapLocal
+            <img src="/cafe247-icon.png" alt="Cafe 24/7" className="w-8 h-8 rounded-lg object-cover shadow-xs" />
+            <span>Cafe 24/7</span>
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-zinc-600">

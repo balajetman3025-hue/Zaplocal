@@ -116,7 +116,7 @@ export function AuthModal() {
           }
         );
         loginWithPayload(res);
-        pushToast('Account created', 'Welcome to ZapLocal!', 'success');
+        pushToast('Account created', 'Welcome to Cafe 24/7!', 'success');
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
@@ -172,9 +172,9 @@ export function AuthModal() {
       <div className="bg-white rounded-2xl border border-violet-200 w-full max-w-xl max-h-[90vh] overflow-y-auto shadow-2xl">
         <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200">
           <div>
-            <h2 className="text-lg font-bold text-zinc-900">Sign In to ZapLocal</h2>
+            <h2 className="text-lg font-bold text-zinc-900">Sign In to Cafe 24/7</h2>
             <p className="text-xs text-zinc-500 mt-0.5">
-              Continue with Google, verify by Email, or create your ZapLocal account.
+              Continue with Google, verify by Email, or create your Cafe 24/7 account.
             </p>
           </div>
           <button

@@ -1,5 +1,5 @@
 {
-  "name": "ZapLocal — Hyperlocal E-Commerce & Instant Delivery",
+  "name": "Cafe 24/7 — Hyperlocal E-Commerce & Instant Delivery",
   "description": "Hyperlocal quick-commerce marketplace connecting local shops, delivery drivers, and customers with real-time order tracking, personalized coupons, and live GPS delivery.",
   "requestFramePermissions": ["geolocation", "camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

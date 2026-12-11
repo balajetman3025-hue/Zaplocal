@@ -24,8 +24,8 @@ function PlatformShell() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="px-3 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 bg-white text-violet-950 whitespace-nowrap">
-              <ShoppingBag className="w-3.5 h-3.5" />
-              <span>ZapLocal</span>
+              <img src="/cafe247-icon.png" alt="Cafe 24/7" className="w-4 h-4 rounded-sm object-cover" />
+              <span>Cafe 24/7</span>
             </span>
             <span className="hidden sm:inline text-violet-200/90">
               Hyperlocal delivery from neighbourhood stores in minutes
